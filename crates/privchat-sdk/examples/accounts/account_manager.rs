@@ -643,6 +643,19 @@ impl MultiAccountManager {
         channel_type: u8,
         text: &str,
     ) -> BoxResult<ClientSubmitResponse> {
+        self.send_text_timed(key, channel_id, channel_type, text)
+            .await
+            .map(|(response, _, _)| response)
+    }
+
+    pub async fn send_text_timed(
+        &self,
+        key: &str,
+        channel_id: u64,
+        channel_type: u8,
+        text: &str,
+    ) -> BoxResult<(ClientSubmitResponse, u128, u128)> {
+        let start = std::time::Instant::now();
         let pts: GetChannelPtsResponse = self
             .rpc_typed(
                 key,
@@ -654,7 +667,8 @@ impl MultiAccountManager {
             )
             .await?;
 
-        self.rpc_typed(
+        let submit = std::time::Instant::now();
+        let response = self.rpc_typed(
             key,
             routes::sync::SUBMIT,
             &ClientSubmitRequest {
@@ -671,7 +685,8 @@ impl MultiAccountManager {
                 device_id: None,
             },
         )
-        .await
+        .await?;
+        Ok((response, (submit - start).as_micros(), submit.elapsed().as_micros()))
     }
 
     pub async fn message_history(

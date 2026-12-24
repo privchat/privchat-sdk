@@ -3358,6 +3358,7 @@ enum Command {
         resp: oneshot::Sender<Result<()>>,
     },
     RpcCall {
+        queued_at: Instant,
         route: String,
         body_json: String,
         resp: oneshot::Sender<Result<String>>,
@@ -4189,6 +4190,12 @@ fn plan_anti_entropy_page(
         plan.last_consumed = Some(observation.key);
     }
     plan
+}
+
+mod actor_timing;
+
+fn timeline_foreground_rpc(route: &str) -> bool {
+    matches!(route, routes::sync::GET_CHANNEL_PTS | routes::sync::SUBMIT)
 }
 
 // notify_one retains a permit even when no repair pass is running. Consume
@@ -7440,69 +7447,15 @@ impl State {
                     input.setting = setting;
                     input.order_seq = order_seq;
                     input.searchable_word = searchable_word;
-                    let upserted = self
-                        .storage
-                        .upsert_remote_message_with_result(input)
-                        .await?;
-                    let message_id = upserted.message_id;
-                    // During bootstrap/periodic sync, do NOT bump unread —
-                    // the authoritative count is a local projection from message timeline + read cursor.
-                    // For realtime push messages, bump_unread_on_incoming is true.
                     let from_self = current_user_id.map(|v| v == from_uid).unwrap_or(false);
-                    // A delayed/replayed realtime message at or before our read cursor is already
-                    // read. Do not bump first and rely on a later channel read to self-heal: that
-                    // makes the unread badge flash and was the reason stale unread was previously
-                    // preserved incorrectly in LocalStore.
-                    let is_after_read_cursor = if bump_unread_on_incoming {
-                        match self
-                            .storage
-                            .get_channel_extra(channel_id, channel_type)
-                            .await
-                        {
-                            Ok(Some(extra)) => {
-                                u64::try_from(pts).unwrap_or_default() > extra.keep_pts
-                            }
-                            Ok(None) | Err(_) => true,
-                        }
-                    } else {
-                        false
-                    };
-                    // SYSTEM_MESSAGE_SPEC §6：系统消息不计入未读。服务端（fe54ee0 起）
-                    // 已不给 System 记未读，这里是同一条规则的本地投影——少了它，
-                    // 「你们已成为好友」这类灰条会让角标 +1，真机双端实测过。
-                    let is_system_message =
-                        message_type == ContentMessageType::System.as_u32() as i32;
-                    let should_bump_unread = bump_unread_on_incoming
-                        && !from_self
-                        && !is_system_message
-                        && upserted.inserted_new
-                        && is_after_read_cursor;
-                    if inbound_logs_enabled() {
-                        eprintln!(
-                            "[SDK.unread] message apply: channel_id={} channel_type={} message_id={} server_message_id={} from_uid={} from_self={} inserted_new={} bump_unread_on_incoming={} is_after_read_cursor={} should_bump_unread={}",
-                            channel_id,
-                            channel_type,
-                            message_id,
-                            server_message_id,
-                            from_uid,
-                            from_self,
-                            upserted.inserted_new,
-                            bump_unread_on_incoming,
-                            is_after_read_cursor,
-                            should_bump_unread
-                        );
+                    let may_bump = bump_unread_on_incoming && !from_self
+                        && message_type != ContentMessageType::System.as_u32() as i32;
+                    let applied = self.storage.apply_timeline_message(input, may_bump).await?;
+                    let upserted = applied.message;
+                    let message_id = upserted.message_id;
+                    if let Some(peer) = applied.hydrate_peer {
+                        self.enqueue_timeline_peer(peer);
                     }
-                    let _ = self
-                        .update_channel_last_message(
-                            channel_id,
-                            channel_type,
-                            &content,
-                            timestamp,
-                            message_id,
-                            Some(from_uid),
-                            should_bump_unread,
-                        )
-                        .await;
 
                     // Auto-download thumbnail for incoming image/video messages
                     let is_image_or_video = message_type
@@ -14322,6 +14275,15 @@ impl State {
             .map_err(|e| Error::Serialization(format!("decode {route} response: {e}")))
     }
 
+    fn enqueue_timeline_peer(&mut self, peer: u64) {
+        if !self.peer_hydration_seen.contains(&peer)
+            && self.peer_hydration_queue.len() < PEER_HYDRATION_QUEUE_LIMIT
+        {
+            self.peer_hydration_seen.insert(peer);
+            self.peer_hydration_queue.push_back(peer);
+        }
+    }
+
     async fn update_channel_last_message(
         &mut self,
         channel_id: u64,
@@ -14333,6 +14295,10 @@ impl State {
         bump_unread: bool,
     ) -> Result<()> {
         let existing = self.storage.get_channel_by_id(channel_id).await?;
+        // Keep the version from the same snapshot as top/mute/name. A
+        // second read could attach a newer version to stale preview fields
+        // and bypass upsert_channel's version guard.
+        let existing_version = existing.as_ref().map(|c| c.version).unwrap_or(0);
         let unread_before = existing.as_ref().map(|c| c.unread_count).unwrap_or(0);
         let prev_last_local_message_id = existing
             .as_ref()
@@ -14408,12 +14374,7 @@ impl State {
             // （发布屏障）。立刻排进定向补齐队列——这条路径不读会话列表，
             // 不在这里排的话要等下一次 list_channels 才会被发现。
             if let Some(peer) = inferred_peer_user_id {
-                if !self.peer_hydration_seen.contains(&peer)
-                    && self.peer_hydration_queue.len() < PEER_HYDRATION_QUEUE_LIMIT
-                {
-                    self.peer_hydration_seen.insert(peer);
-                    self.peer_hydration_queue.push_back(peer);
-                }
+                self.enqueue_timeline_peer(peer);
             }
             (
                 String::new(),
@@ -14479,12 +14440,6 @@ impl State {
                 }
             };
 
-        let existing_version = self
-            .storage
-            .get_channel_by_id(channel_id)
-            .await?
-            .map(|c| c.version)
-            .unwrap_or(0);
         self.storage
             .upsert_channel(UpsertChannelInput {
                 channel_id,
@@ -14899,6 +14854,10 @@ impl PrivchatSdk {
             };
             let mut inbound_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut health_tick = interval(Duration::from_secs(15));
+            let mut deferred_scan = false;
+            let rpc_timing = std::env::var_os("PRIVCHAT_RPC_TIMING").is_some();
+            use actor_timing::Work;
+            let mut work_history = rpc_timing.then(actor_timing::History::default);
             #[allow(unused_mut)]
             let mut health_tick_enabled = true;
             // repair tick 比 health tick 快:损坏的图片/顺序应当尽快自愈,但仍然是
@@ -14976,6 +14935,7 @@ impl PrivchatSdk {
 
                 tokio::select! {
                     _ = &mut sync_retry_sleep => {
+                        let _span = work_history.as_mut().map(|h| h.start(Work::Sync));
                         if actor_logs_enabled() {
                             eprintln!("[SDK.actor] sync retry deadline reached");
                         }
@@ -14990,6 +14950,7 @@ impl PrivchatSdk {
                         }).await;
                     }
                     _ = repair_tick.tick() => {
+                        let _span = work_history.as_mut().map(|h| h.start(Work::Repair));
                         if state.session_state != SessionState::Shutdown
                             && !state.repair_queue.is_empty()
                         {
@@ -15146,6 +15107,7 @@ impl PrivchatSdk {
                         continue;
                     }
                     _ = health_tick.tick(), if health_tick_enabled => {
+                        let _span = work_history.as_mut().map(|h| h.start(Work::Health));
                         if state.session_state == SessionState::Shutdown {
                             continue;
                         }
@@ -15213,13 +15175,23 @@ impl PrivchatSdk {
 
                         if state.session_state == SessionState::Authenticated
                             && state.bootstrap_completed
-                            && state.last_anti_entropy_at.elapsed()
-                                >= Duration::from_secs(60) + state.anti_entropy_jitter
+                            && (deferred_scan || state.last_anti_entropy_at.elapsed()
+                                >= Duration::from_secs(60) + state.anti_entropy_jitter)
                         {
-                            // Advance before RPC so a transient failure cannot turn the
-                            // 15s health tick into an unbounded retry loop.
+                            // Let foreground commands interrupt an idempotent scan once.
+                            // Reserve the next tick for progress even under steady traffic.
                             state.last_anti_entropy_at = Instant::now();
-                            if let Err(err) = state.run_anti_entropy_once().await {
+                            let scan = if deferred_scan {
+                                Some(state.run_anti_entropy_once().await)
+                            } else if !rx.is_empty() {
+                                None
+                            } else {
+                                run_preemptible_background(
+                                    &foreground_wakeup_actor, state.run_anti_entropy_once(),
+                                ).await
+                            };
+                            deferred_scan = scan.is_none();
+                            if let Some(Err(err)) = scan {
                                 tracing::warn!(error = %err, "anti-entropy pass failed");
                             }
                         }
@@ -15238,6 +15210,7 @@ impl PrivchatSdk {
                         }
                     }
                     _ = &mut retry_sleep => {
+                        let _span = work_history.as_mut().map(|h| h.start(Work::Reconnect));
                         // Retry driver: the deadline fired. Guard again because state
                         // may have changed between pin and wake.
                         let awaiting_reauth = state.session_state == SessionState::Connected
@@ -15409,6 +15382,17 @@ impl PrivchatSdk {
                     }
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else { break; };
+                        let _span = work_history.as_mut().map(|h| {
+                            let kind = match &cmd {
+                                Command::InboundFrame { .. } => Work::Inbound,
+                                Command::RpcCall { queued_at, route, .. } if timeline_foreground_rpc(route) => {
+                                    h.report(*queued_at, route == routes::sync::GET_CHANNEL_PTS);
+                                    Work::Command
+                                }
+                                _ => Work::Command,
+                            };
+                            h.start(kind)
+                        });
                         if matches!(&cmd,
                             Command::ResumeChannelDifference { .. }
                             | Command::ListMessages { .. }
@@ -16231,10 +16215,17 @@ impl PrivchatSdk {
                         let _ = resp.send(result);
                     }
                     Command::RpcCall {
+                        queued_at,
                         route,
                         body_json,
                         resp,
                     } => {
+                        let started = Instant::now();
+                        let foreground = timeline_foreground_rpc(&route);
+                        if foreground {
+                            acknowledge_foreground_read(&foreground_wakeup_actor).await;
+                        }
+                        let is_head = route == routes::sync::GET_CHANNEL_PTS;
                         // 白名单路由（auth/login/register/refresh/send-sms 等）是 server 白名单接口，
                         // 自带 token 校验（refresh 用 refresh_token JWT 自签名，login 用密码），
                         // 不需要 access_token 已认证的 IM session。SDK 强制 require_authenticated
@@ -16286,6 +16277,13 @@ impl PrivchatSdk {
                             }
                             Err(e) => Err(e),
                         };
+                        if rpc_timing && foreground {
+                            // Only fixed labels and numeric durations, never request data.
+                            eprintln!("timeline_rpc {} {} {}",
+                                if is_head { "head" } else { "submit" },
+                                started.duration_since(queued_at).as_micros(),
+                                started.elapsed().as_micros());
+                        }
                         let _ = resp.send(result);
                     }
                     Command::RunBootstrapSync { resp } => {
@@ -19134,8 +19132,12 @@ impl PrivchatSdk {
     pub async fn rpc_call(&self, route: String, body_json: String) -> Result<String> {
         self.ensure_running()?;
         let (resp_tx, resp_rx) = oneshot::channel();
+        if timeline_foreground_rpc(&route) {
+            self.foreground_wakeup.notify_one();
+        }
         self.tx
             .send(Command::RpcCall {
+                queued_at: Instant::now(),
                 route,
                 body_json,
                 resp: resp_tx,
@@ -22433,6 +22435,15 @@ mod tests {
     fn live_and_background_message_events_have_distinct_reasons() {
         assert_eq!(timeline_reason_for_message(true), "realtime_message");
         assert_eq!(timeline_reason_for_message(false), "sync_entity");
+    }
+
+    #[test]
+    fn timeline_priority_is_limited_to_foreground_submission() {
+        use privchat_protocol::rpc::routes::sync;
+        assert!(super::timeline_foreground_rpc(sync::GET_CHANNEL_PTS));
+        assert!(super::timeline_foreground_rpc(sync::SUBMIT));
+        assert!(!super::timeline_foreground_rpc(sync::BATCH_GET_CHANNEL_PTS));
+        assert!(!super::timeline_foreground_rpc(sync::GET_DIFFERENCE));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25862,6 +25873,8 @@ mod tests {
                 .await
                 .expect("read channel")
                 .expect("channel exists");
+            assert_eq!(channel.version, 1, "preview must preserve entity version");
+            assert_eq!(channel.peer_user_id, Some(20001));
             assert_eq!(channel.unread_count, expected_unread, "pts={pts}");
         }
 

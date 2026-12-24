@@ -371,6 +371,11 @@ pub struct SledQueueMigration {
     pub quarantined: usize,
 }
 
+pub(crate) struct TimelineApply {
+    pub(crate) message: UpsertRemoteMessageResult,
+    pub(crate) hydrate_peer: Option<u64>,
+}
+
 /// A guard that returns the connection to the cache when dropped
 pub struct ConnGuard<'a> {
     conn: Option<Connection>,
@@ -714,6 +719,20 @@ impl LocalStore {
             );",
         )
         .map_err(|e| Error::Storage(format!("create auth_session: {e}")))?;
+
+        // Keep these optional access paths outside the migration ledger.
+        // Older beta clients rebuild any database with a version above 1.
+        // Do not change the partial UNIQUE index: pending messages may share 0.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS msg_lookup_server_id ON message(server_message_id);
+             CREATE INDEX IF NOT EXISTS msg_channel_preview ON message(
+                 channel_id, channel_type,
+                 COALESCE(pts, 0) DESC,
+                 CASE WHEN COALESCE(server_message_id, 0) <= 0 THEN 1 ELSE 0 END DESC,
+                 COALESCE(server_message_id, 0) DESC, id DESC
+             );",
+        )
+        .map_err(|e| Error::Storage(format!("index message lookups: {e}")))?;
 
         Self::repair_polluted_user_versions(&conn)?;
         Ok(())
@@ -1852,6 +1871,74 @@ impl LocalStore {
         }
     }
 
+    /// Apply a received timeline row and advance the visible channel together.
+    /// Publish peer hydration work only after the transaction succeeds.
+    pub(crate) fn apply_timeline_message(
+        &self,
+        uid: &str,
+        input: &UpsertRemoteMessageInput,
+        may_bump: bool,
+    ) -> Result<TimelineApply> {
+        let mut conn = self.conn_for_user(uid)?;
+        let tx = conn.transaction()
+            .map_err(|e| Error::Storage(format!("begin timeline apply: {e}")))?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let current = uid.parse::<u64>().ok();
+        let message = Self::upsert_one_in_tx(&tx, input, now, current)?;
+        let channel = input.channel_id as i64;
+        let kind = input.channel_type;
+        let keep: Option<i64> = tx.query_row(
+            "SELECT keep_pts FROM channel_extra WHERE channel_id=?1 AND channel_type=?2",
+            params![channel, kind], |r| r.get(0),
+        ).optional().map_err(|e| Error::Storage(format!("timeline cursor: {e}")))?;
+        let bump = may_bump && message.inserted_new && current != Some(input.from_uid)
+            && keep.is_none_or(|pts| input.pts > pts);
+
+        // Select the same indexed timeline head as get_channel_by_id. Neither
+        // a replay nor an older arrival may replace a newer local preview.
+        // Leave entity version, peer identity and user preferences untouched.
+        let project = || tx.execute(
+            "UPDATE channel SET
+               (last_local_message_id,last_msg_timestamp,last_msg_content,unread_count) = (
+                 SELECT m.id,m.created_at,COALESCE(m.content,''),
+                        CASE WHEN m.pts > 0 AND m.pts <= ?3 THEN 0
+                             ELSE MIN(2147483647, MAX(0,COALESCE(channel.unread_count,0)) + ?4) END
+                 FROM message m WHERE m.channel_id=?1 AND m.channel_type=?2
+                 ORDER BY COALESCE(m.pts,0) DESC,
+                          CASE WHEN COALESCE(m.server_message_id,0)<=0 THEN 1 ELSE 0 END DESC,
+                          COALESCE(m.server_message_id,0) DESC, m.id DESC LIMIT 1
+               ), updated_at=?5
+             WHERE channel_id=?1 AND channel_type=?2 AND COALESCE(is_deleted,0)=0",
+            params![channel, kind, keep, bump, now],
+        ).map_err(|e| Error::Storage(format!("timeline preview: {e}")));
+        let mut hydrate_peer = None;
+        if project()? == 0 {
+            let peer = (kind == crate::ChannelType::Direct.as_wire() as i32
+                && input.from_uid != 0 && current != Some(input.from_uid)
+                && input.from_uid != crate::SYSTEM_ACCOUNT_UID).then_some(input.from_uid);
+            // A local placeholder has version zero. Never revive a newer
+            // tombstone or allow an old replay to move its timestamp back.
+            let created = tx.execute(
+                "INSERT INTO channel(channel_id,channel_type,channel_name,channel_remark,avatar,
+                    unread_count,top,mute,version,updated_at,created_at,peer_user_id)
+                 VALUES (?1,?2,'','','',0,0,0,0,?3,?3,?4)
+                 ON CONFLICT(channel_id) DO UPDATE SET is_deleted=0,unread_count=0,
+                    peer_user_id=COALESCE(channel.peer_user_id,excluded.peer_user_id)
+                 WHERE channel.channel_type=?2 AND channel.is_deleted=1 AND channel.version=0
+                   AND (SELECT created_at FROM message WHERE id=?5)>IFNULL(channel.last_msg_timestamp,0)",
+                params![channel, kind, now, peer, message.message_id],
+            ).map_err(|e| Error::Storage(format!("timeline channel: {e}")))?;
+            if created != 0 {
+                if project()? != 1 {
+                    return Err(Error::Storage("missing timeline channel after insert".into()));
+                }
+                hydrate_peer = peer;
+            }
+        }
+        tx.commit().map_err(|e| Error::Storage(format!("commit timeline apply: {e}")))?;
+        Ok(TimelineApply { message, hydrate_peer })
+    }
+
     fn batch_upsert_inner(
         &self,
         uid: &str,
@@ -2604,7 +2691,9 @@ impl LocalStore {
     pub fn get_channel_by_id(&self, uid: &str, channel_id: u64) -> Result<Option<StoredChannel>> {
         let conn = self.conn_for_user(uid)?;
         let uid_i64 = uid.parse::<i64>().unwrap_or_default();
-        let mut channel = conn.query_row(
+        // Reuse the preview and identity joins on this user's connection.
+        // Only the statement is cached. Every call reads the current rows.
+        let mut query = conn.prepare_cached(
             "SELECT
                 c.channel_id,
                 c.channel_type,
@@ -2749,6 +2838,8 @@ impl LocalStore {
              WHERE c.channel_id = ?1
                AND COALESCE(c.is_deleted, 0) = 0
              LIMIT 1",
+        ).map_err(|e| Error::Storage(format!("prepare channel by id: {e}")))?;
+        let mut channel = query.query_row(
             params![channel_id as i64],
             |row| {
                 Ok(StoredChannel {
@@ -7661,6 +7752,79 @@ mod tests {
     }
 
     #[test]
+    fn timeline_projection_rolls_back_message_and_replay_preserves_channel() {
+        let store = test_store();
+        let uid = "10004";
+        let mut input = UpsertRemoteMessageInput {
+            server_message_id: 700001, local_message_id: 0, channel_id: 200, channel_type: 1,
+            timestamp: 1_700_000_000_000, from_uid: 12345, message_type: 0,
+            content: "first".into(), status: 2, pts: 100, setting: 0, order_seq: 100,
+            searchable_word: "first".into(), extra: "{}".into(), mime_type: None,
+            timestamp_precision: crate::canonical_inbound::TimePrecision::Milliseconds,
+            revoked: false,
+        };
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "INSERT INTO channel(channel_id, channel_type, top, mute, version, peer_user_id)
+             VALUES (200,1,1,1,42,12345);
+             CREATE TRIGGER reject_preview BEFORE UPDATE ON channel
+             BEGIN SELECT RAISE(ABORT, 'reject preview'); END;"
+        ).unwrap();
+        assert!(matches!(store.apply_timeline_message(uid,&input,true),
+                         Err(crate::Error::Storage(s)) if s.contains("reject preview")));
+        {
+            let conn = store.conn_for_user(uid).unwrap();
+            let count:i64 = conn.query_row("SELECT COUNT(*) FROM message",[],|r|r.get(0)).unwrap();
+            assert_eq!(count,0);
+            conn.execute_batch("DROP TRIGGER reject_preview;").unwrap();
+        }
+        let first = store.apply_timeline_message(uid,&input,true).unwrap();
+        assert!(first.message.inserted_new && first.hydrate_peer.is_none());
+        let duplicate = store.apply_timeline_message(uid,&input,true).unwrap();
+        assert!(!duplicate.message.inserted_new);
+        assert_eq!(first.message.message_id,duplicate.message.message_id);
+        input.server_message_id += 1;
+        input.pts = 90;
+        input.order_seq = 90;
+        input.content = "older".into();
+        store.apply_timeline_message(uid,&input,false).unwrap();
+        {
+            let conn=store.conn_for_user(uid).unwrap();
+            let row:(String,i64,i64,i64,i64,i64)=conn.query_row(
+                "SELECT last_msg_content,unread_count,version,top,mute,peer_user_id
+                 FROM channel WHERE channel_id=200",[],
+                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+            ).unwrap();
+            assert_eq!(row,("first".into(),1,42,1,1,12345));
+        }
+        input.server_message_id += 1;
+        input.channel_id = 201;
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "CREATE TRIGGER reject_new BEFORE INSERT ON channel
+             BEGIN SELECT RAISE(ABORT, 'reject new'); END;"
+        ).unwrap();
+        assert!(matches!(store.apply_timeline_message(uid, &input, true),
+            Err(crate::Error::Storage(s)) if s.contains("reject new")));
+        store.conn_for_user(uid).unwrap().execute_batch("DROP TRIGGER reject_new;").unwrap();
+        let retry = store.apply_timeline_message(uid, &input, true).unwrap();
+        assert!(retry.message.inserted_new);
+        assert_eq!(retry.hydrate_peer, Some(12345));
+        assert!(store.apply_timeline_message(uid, &input, true).unwrap().hydrate_peer.is_none());
+        let conn = store.conn_for_user(uid).unwrap();
+        let row: (i64, i64) = conn.query_row(
+            "SELECT unread_count,peer_user_id FROM channel WHERE channel_id=201", [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(row, (1, 12345));
+        conn.execute_batch("UPDATE channel SET is_deleted=1,version=2 WHERE channel_id=201").unwrap();
+        drop(conn);
+        input.timestamp += 1000;
+        input.server_message_id += 1;
+        input.pts += 1;
+        store.apply_timeline_message(uid, &input, true).unwrap();
+        assert!(store.get_channel_by_id(uid, 201).unwrap().is_none());
+    }
+
+    #[test]
     fn upsert_remote_message_is_idempotent_by_server_message_id() {
         let store = test_store();
         let uid = "10004";
@@ -10700,6 +10864,49 @@ mod tests {
         );
         drop(reopened);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn message_lookup_indexes_preserve_existing_pending_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.db");
+        let open = || {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "key", &LocalStore::derive_encryption_key("42"))
+                .unwrap();
+            conn
+        };
+        {
+            let mut conn = open();
+            super::embedded::migrations::runner().run(&mut conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO message(channel_id, channel_type, server_message_id, pts)
+                 VALUES(1,2,0,7),(1,2,0,7),(1,2,99,7),(1,2,100,6);",
+            ).unwrap();
+        }
+        let store = LocalStore::open_at(dir.path().to_path_buf()).unwrap();
+        for _ in 0..2 {
+            store.init_user_db("42", &path).unwrap();
+            let conn = open();
+            assert!(!LocalStore::has_pre_baseline_ledger(&conn).unwrap());
+            let count: i64 = conn.query_row("SELECT count(*) FROM message", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 4);
+            let lookup = "SELECT id FROM message WHERE server_message_id=?1 LIMIT 1";
+            let preview = "SELECT m.id FROM message m WHERE m.channel_id=?1 AND m.channel_type=2
+                ORDER BY COALESCE(m.pts,0) DESC,
+                CASE WHEN COALESCE(m.server_message_id,0)<=0 THEN 1 ELSE 0 END DESC,
+                COALESCE(m.server_message_id,0) DESC, m.id DESC LIMIT 1";
+            for (query, arg, id, index) in [
+                (lookup, 99, 3, "msg_lookup_server_id"),
+                (preview, 1, 2, "msg_channel_preview"),
+            ] {
+                assert_eq!(conn.query_row(query, [arg], |r| r.get::<_, i64>(0)).unwrap(), id);
+                let plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap()
+                    .query_map([arg], |r| r.get::<_, String>(3)).unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>().unwrap().join(" ");
+                assert!(plan.contains(index) && !plan.contains("TEMP B-TREE"), "{plan}");
+            }
+        }
     }
 
     /// 🔴 1.0.0 beta1 之前建的本地库必须被**重建**，而不是让 refinery 报发散后

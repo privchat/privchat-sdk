@@ -20,7 +20,7 @@ use std::thread;
 
 use tokio::sync::oneshot;
 
-use crate::local_store::{LocalAccountEntry, LocalStore, StoragePaths, UserAvatarCacheRow};
+use crate::local_store::{LocalAccountEntry, LocalStore, StoragePaths, TimelineApply, UserAvatarCacheRow};
 use crate::{
     Error, LoginResult, MentionInput, NewMessage, PendingTimelineMutation, Result, SessionSnapshot,
     StoredBlacklistEntry, StoredChannel, StoredChannelExtra, StoredChannelMember, StoredFriend,
@@ -103,6 +103,11 @@ enum StorageCmd {
     GetMessageById {
         message_id: u64,
         resp: oneshot::Sender<Result<Option<StoredMessage>>>,
+    },
+    ApplyTimelineMessage {
+        input: UpsertRemoteMessageInput,
+        may_bump: bool,
+        resp: oneshot::Sender<Result<TimelineApply>>,
     },
     UpsertRemoteMessageWithResult {
         input: UpsertRemoteMessageInput,
@@ -792,6 +797,17 @@ impl StorageHandle {
             })
             .map_err(|_| Error::ActorClosed)?;
         resp_rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
+    pub(crate) async fn apply_timeline_message(
+        &self,
+        input: UpsertRemoteMessageInput,
+        may_bump: bool,
+    ) -> Result<TimelineApply> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ApplyTimelineMessage { input, may_bump, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
     }
 
     pub async fn upsert_remote_message_with_result(
@@ -2270,6 +2286,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::GetMessageById { message_id, resp } => {
             with_uid!(resp, |uid| store.get_message_by_id(&uid, message_id));
+        }
+        StorageCmd::ApplyTimelineMessage { input, may_bump, resp } => {
+            with_uid!(resp, |uid| store.apply_timeline_message(&uid, &input, may_bump));
         }
         StorageCmd::UpsertRemoteMessageWithResult { input, resp } => {
             with_uid!(resp, |uid| store
