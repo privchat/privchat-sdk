@@ -4182,6 +4182,18 @@ fn plan_anti_entropy_page(
     plan
 }
 
+// notify_one retains a permit even when no repair pass is running. Consume
+// that permit when the actor actually starts handling the foreground read.
+// Otherwise periodic reads can cancel every later repair tick indefinitely.
+// Queued commands still take priority via rx.is_empty() before each pass.
+async fn acknowledge_foreground_read(wakeup: &tokio::sync::Notify) {
+    tokio::select! {
+        biased;
+        _ = wakeup.notified() => {},
+        _ = std::future::ready(()) => {},
+    }
+}
+
 async fn run_preemptible_background<F>(
     foreground_wakeup: &tokio::sync::Notify,
     work: F,
@@ -15385,6 +15397,15 @@ impl PrivchatSdk {
                     }
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else { break; };
+                        if matches!(&cmd,
+                            Command::ResumeChannelDifference { .. }
+                            | Command::ListMessages { .. }
+                            | Command::ListMessagesAround { .. }
+                            | Command::QueryTimelineSnapshot { .. }
+                            | Command::FetchChannelHistory { .. }
+                        ) {
+                            acknowledge_foreground_read(&foreground_wakeup_actor).await;
+                        }
                         match cmd {
                     #[cfg(test)]
                     Command::HoldActorForLocalReadTest {entered,release} => {
@@ -22400,6 +22421,16 @@ mod tests {
     fn live_and_background_message_events_have_distinct_reasons() {
         assert_eq!(timeline_reason_for_message(true), "realtime_message");
         assert_eq!(timeline_reason_for_message(false), "sync_entity");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn completed_foreground_reads_do_not_starve_repair() {
+        let wakeup = tokio::sync::Notify::new();
+        for _ in 0..8 {
+            wakeup.notify_one();
+            super::acknowledge_foreground_read(&wakeup).await;
+            assert_eq!(run_preemptible_background(&wakeup, std::future::ready(7)).await, Some(7));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -21,6 +21,7 @@ mod cross_transport;
 mod dead_recovery;
 mod phases;
 mod restart_fault;
+mod gate_load;
 mod types;
 
 use account_manager::MultiAccountManager;
@@ -79,6 +80,9 @@ async fn main() -> BoxResult<()> {
     println!("duration     : {:.2}s", summary.duration.as_secs_f64());
 
     if summary.failed == 0 {
+        if let Some(dir) = std::env::var_os("PRIVCHAT_GATE_LOAD_DIR") {
+            gate_load::run(&manager, std::path::Path::new(&dir)).await?;
+        }
         if let Some(dir) = std::env::var_os("PRIVCHAT_DEAD_RECOVERY_DIR") {
             dead_recovery::run(&manager, std::path::Path::new(&dir)).await?;
         }
