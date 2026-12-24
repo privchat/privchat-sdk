@@ -5612,11 +5612,15 @@ impl LocalStore {
             .query_row(
                 "SELECT COUNT(1)
                  FROM message m
+                 LEFT JOIN message_extra e ON e.message_id = m.id
                  WHERE m.channel_id = ?1
                    AND m.channel_type = ?2
                    AND m.from_uid != ?3
+                   AND m.type != ?5
+                   AND COALESCE(e.revoke, 0) = 0
                    AND COALESCE(m.pts, 0) > ?4",
-                params![channel_id as i64, channel_type, uid_num as i64, keep_pts],
+                params![channel_id as i64, channel_type, uid_num as i64, keep_pts,
+                    privchat_protocol::ContentMessageType::System.as_u32() as i32],
                 |r| r.get(0),
             )
             .map_err(|e| Error::Storage(format!("count materialized unread: {e}")))?;

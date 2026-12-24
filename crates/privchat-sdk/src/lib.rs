@@ -10274,24 +10274,27 @@ impl State {
         let Some(channel) = self.storage.get_channel_by_id(channel_id).await? else {
             return Ok(());
         };
-        let Some(extra) = self
-            .storage
-            .get_channel_extra(channel_id, channel_type)
-            .await?
-        else {
-            return Ok(());
-        };
+        let keep_pts = self.storage.get_channel_extra(channel_id, channel_type)
+            .await?.map(|extra| extra.keep_pts).unwrap_or(0);
         let max_pts = self
             .storage
             .max_message_pts(channel_id, channel_type)
             .await?;
-        if max_pts == 0 || extra.keep_pts < max_pts {
+        if max_pts == 0 {
             return Ok(());
         }
-        let exact_unread = self
+        let materialized = self
             .storage
             .count_materialized_unread(channel_id, channel_type)
             .await?;
+        // A lost push can leave an existing channel at zero after a successful
+        // difference. Recovered rows are a lower bound, not an increment to
+        // the cold-start baseline. Only a covering cursor proves zero.
+        let exact_unread = if keep_pts >= max_pts {
+            materialized
+        } else {
+            channel.unread_count.max(materialized)
+        };
         if channel.unread_count == exact_unread {
             return Ok(());
         }
@@ -24977,6 +24980,9 @@ mod tests {
         assert_eq!(channel.mute, 1);
         assert_eq!(channel.version, 5);
 
+        state.reconcile_channel_unread_after_difference(90001, 2).await.unwrap();
+        assert_eq!(state.storage.get_channel_unread_count(90001, 2).await.unwrap(), 7);
+
         state.storage.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -25878,6 +25884,16 @@ mod tests {
             event,
             SdkEvent::TimelineUpdated { reason, .. } if reason == "sync_entity"
         )));
+
+        // A lost realtime push recovered through difference contributes once.
+        for _ in 0..2 {
+            state
+                .reconcile_channel_unread_after_difference(channel_id, channel_type)
+                .await
+                .unwrap();
+            let unread = state.storage.get_channel_unread_count(channel_id, channel_type).await.unwrap();
+            assert_eq!(unread, 2);
+        }
 
         state.storage.shutdown();
         let _ = std::fs::remove_dir_all(dir);

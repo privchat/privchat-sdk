@@ -80,6 +80,9 @@ async fn main() -> BoxResult<()> {
     println!("duration     : {:.2}s", summary.duration.as_secs_f64());
 
     if summary.failed == 0 {
+        if let Some(dir) = std::env::var_os("PRIVCHAT_GROUP_DIR") {
+            gate_load::group(&mut manager, std::path::Path::new(&dir)).await?;
+        }
         if let Some(dir) = std::env::var_os("PRIVCHAT_GATE_LOAD_DIR") {
             gate_load::run(&manager, std::path::Path::new(&dir)).await?;
         }
