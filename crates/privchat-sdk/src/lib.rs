@@ -412,6 +412,15 @@ fn android_system_property(_key: &str) -> Option<String> {
     None
 }
 
+// Rust reports Linux as the kernel on aarch64-unknown-linux-ohos.
+fn client_platform() -> &'static str {
+    if cfg!(target_env = "ohos") {
+        "ohos"
+    } else {
+        std::env::consts::OS
+    }
+}
+
 fn default_client_type(os: &str) -> String {
     env_var_trimmed("PRIVCHAT_CLIENT_TYPE").unwrap_or_else(|| os.to_string())
 }
@@ -8923,7 +8932,7 @@ impl State {
             eprintln!("[SDK.actor] login: enter");
         }
         let timeout = self.timeout();
-        let os = std::env::consts::OS.to_string();
+        let os = client_platform().to_string();
         let device_name = default_device_name(&os);
         let device_model = default_device_model();
         let manufacturer = default_manufacturer();
@@ -9002,7 +9011,7 @@ impl State {
         device_id: String,
     ) -> Result<LoginResult> {
         let timeout = self.timeout();
-        let os = std::env::consts::OS.to_string();
+        let os = client_platform().to_string();
         let device_name = default_device_name(&os);
         let device_model = default_device_model();
         let manufacturer = default_manufacturer();
@@ -9082,7 +9091,7 @@ impl State {
         let timeout = auth_request_timeout(self.timeout());
         let token_for_persist = token.clone();
         let device_id_for_persist = device_id.clone();
-        let os = std::env::consts::OS.to_string();
+        let os = client_platform().to_string();
         let app_id = default_app_id(&os);
         let app_package = default_app_package(&os);
         let device_name = default_device_name(&os);
@@ -9101,7 +9110,7 @@ impl State {
             },
             device_info: DeviceInfo {
                 device_id,
-                device_type: DeviceType::from_str(std::env::consts::OS),
+                device_type: DeviceType::from_str(&os),
                 app_id,
                 push_token: None,
                 push_channel: None,
