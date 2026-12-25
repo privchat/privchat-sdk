@@ -4193,6 +4193,7 @@ fn plan_anti_entropy_page(
 }
 
 mod actor_timing;
+mod timeline_batch;
 
 fn timeline_foreground_rpc(route: &str) -> bool {
     matches!(route, routes::sync::GET_CHANNEL_PTS | routes::sync::SUBMIT)
@@ -7320,75 +7321,83 @@ impl State {
                 }
             }
             "message" => {
-                for item in items {
-                    let payload = item
-                        .payload
-                        .clone()
-                        .unwrap_or_else(|| serde_json::json!({}));
-                    let message_sync =
-                        serde_json::from_value::<MessageSyncPayload>(payload).unwrap_or_default();
-                    let server_message_id = message_sync
-                        .server_message_id
-                        .or(message_sync.message_id)
-                        .or(message_sync.id)
-                        .or_else(|| Self::parse_entity_id_u64(&item.entity_id))
-                        .unwrap_or(0);
-                    if server_message_id == 0 {
-                        continue;
-                    }
-                    let scoped_channel = Self::parse_channel_scope(scope);
-                    let channel_type_scope = scoped_channel.map(|v| v.0);
-                    let channel_id_scope = scoped_channel.map(|v| v.1);
-                    let channel_id = message_sync.channel_id.or(channel_id_scope).unwrap_or(0);
-                    let channel_type = message_sync
-                        .channel_type
-                        .or(message_sync.type_field)
-                        .or(message_sync.conversation_type)
-                        .or(channel_type_scope)
-                        .map(|v| if v == 0 { 1 } else { v })
-                        .unwrap_or(1);
-                    let local_message_id = message_sync.local_message_id.unwrap_or(0);
-                    let timestamp = message_sync
-                        .timestamp
-                        .or(message_sync.created_at)
-                        .or(message_sync.send_time)
-                        .unwrap_or(now_ms);
-                    let from_uid = message_sync
-                        .from_uid
-                        .or(message_sync.sender_id)
-                        .or(message_sync.from)
-                        .or(message_sync.uid)
-                        .unwrap_or(0);
-                    let message_type = message_sync.message_type.unwrap_or_else(|| {
-                        i32::try_from(ContentMessageType::Text.as_u32()).unwrap_or(0)
-                    });
-                    let content = message_sync
-                        .content
-                        .clone()
-                        .or(message_sync.text.clone())
-                        .or(message_sync.body.clone())
-                        .unwrap_or_default();
-                    let status = message_sync.status.unwrap_or(2);
-                    let pts = message_sync.pts.unwrap_or(item.version as i64);
-                    let setting = message_sync.setting.unwrap_or(0);
-                    let order_seq = message_sync.order_seq.unwrap_or(item.version as i64);
-                    let searchable_word = message_sync.searchable_word.unwrap_or_default();
-                    let extra = message_sync.extra.unwrap_or_default();
-                    if item.deleted {
-                        let revoker = content.parse::<serde_json::Value>().ok().and_then(|value| {
-                            Self::json_get_u64(&value, &["revoked_by", "revoker"])
+                // Revocations are ordered barriers, never part of an insert transaction.
+                for chunk in items
+                    .chunk_by(|a, b| !a.deleted && !b.deleted)
+                    .flat_map(|run| run.chunks(timeline_batch::LIMIT))
+                {
+                    let mut inputs = Vec::with_capacity(chunk.len());
+                    let mut effects = Vec::with_capacity(chunk.len());
+                    for item in chunk {
+                        let payload = item
+                            .payload
+                            .clone()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let message_sync = serde_json::from_value::<MessageSyncPayload>(payload)
+                            .unwrap_or_default();
+                        let server_message_id = message_sync
+                            .server_message_id
+                            .or(message_sync.message_id)
+                            .or(message_sync.id)
+                            .or_else(|| Self::parse_entity_id_u64(&item.entity_id))
+                            .unwrap_or(0);
+                        if server_message_id == 0 {
+                            continue;
+                        }
+                        let scoped_channel = Self::parse_channel_scope(scope);
+                        let channel_type_scope = scoped_channel.map(|v| v.0);
+                        let channel_id_scope = scoped_channel.map(|v| v.1);
+                        let channel_id = message_sync.channel_id.or(channel_id_scope).unwrap_or(0);
+                        let channel_type = message_sync
+                            .channel_type
+                            .or(message_sync.type_field)
+                            .or(message_sync.conversation_type)
+                            .or(channel_type_scope)
+                            .map(|v| if v == 0 { 1 } else { v })
+                            .unwrap_or(1);
+                        let local_message_id = message_sync.local_message_id.unwrap_or(0);
+                        let timestamp = message_sync
+                            .timestamp
+                            .or(message_sync.created_at)
+                            .or(message_sync.send_time)
+                            .unwrap_or(now_ms);
+                        let from_uid = message_sync
+                            .from_uid
+                            .or(message_sync.sender_id)
+                            .or(message_sync.from)
+                            .or(message_sync.uid)
+                            .unwrap_or(0);
+                        let message_type = message_sync.message_type.unwrap_or_else(|| {
+                            i32::try_from(ContentMessageType::Text.as_u32()).unwrap_or(0)
                         });
-                        match self
-                            .storage
-                            .set_message_revoke_by_server_message_id(
-                                server_message_id,
-                                true,
-                                revoker,
-                            )
-                            .await?
-                        {
-                            Some(revoked_message) => {
-                                eprintln!(
+                        let content = message_sync
+                            .content
+                            .clone()
+                            .or(message_sync.text.clone())
+                            .or(message_sync.body.clone())
+                            .unwrap_or_default();
+                        let status = message_sync.status.unwrap_or(2);
+                        let pts = message_sync.pts.unwrap_or(item.version as i64);
+                        let setting = message_sync.setting.unwrap_or(0);
+                        let order_seq = message_sync.order_seq.unwrap_or(item.version as i64);
+                        let searchable_word = message_sync.searchable_word.unwrap_or_default();
+                        let extra = message_sync.extra.unwrap_or_default();
+                        if item.deleted {
+                            let revoker =
+                                content.parse::<serde_json::Value>().ok().and_then(|value| {
+                                    Self::json_get_u64(&value, &["revoked_by", "revoker"])
+                                });
+                            match self
+                                .storage
+                                .set_message_revoke_by_server_message_id(
+                                    server_message_id,
+                                    true,
+                                    revoker,
+                                )
+                                .await?
+                            {
+                                Some(revoked_message) => {
+                                    eprintln!(
                                     "[SDK.revoke] applied server_message_id={} local_message_id={} channel_id={} channel_type={} revoker={:?}",
                                     server_message_id,
                                     revoked_message.message_id,
@@ -7396,127 +7405,153 @@ impl State {
                                     revoked_message.channel_type,
                                     revoker
                                 );
-                                emitted.push(SdkEvent::TimelineUpdated {
-                                    channel_id: revoked_message.channel_id,
-                                    channel_type: revoked_message.channel_type,
-                                    message_id: revoked_message.message_id,
-                                    reason: "sync_entity_deleted".to_string(),
-                                });
-                            }
-                            None => {
-                                eprintln!(
+                                    emitted.push(SdkEvent::TimelineUpdated {
+                                        channel_id: revoked_message.channel_id,
+                                        channel_type: revoked_message.channel_type,
+                                        message_id: revoked_message.message_id,
+                                        reason: "sync_entity_deleted".to_string(),
+                                    });
+                                }
+                                None => {
+                                    eprintln!(
                                     "[SDK.revoke] existing message not found server_message_id={} channel_id={} channel_type={}",
                                     server_message_id, channel_id, channel_type
                                 );
+                                }
                             }
+                            emitted.push(SdkEvent::SyncEntityChanged {
+                                entity_type: "message".to_string(),
+                                entity_id: item.entity_id.clone(),
+                                deleted: true,
+                            });
+                            continue;
                         }
-                        emitted.push(SdkEvent::SyncEntityChanged {
-                            entity_type: "message".to_string(),
-                            entity_id: item.entity_id.clone(),
-                            deleted: true,
-                        });
-                        continue;
-                    }
-                    if channel_id == 0 {
-                        eprintln!(
+                        if channel_id == 0 {
+                            eprintln!(
                             "[SDK.message] skip sync item without channel server_message_id={} deleted=false",
                             server_message_id
                         );
+                            continue;
+                        }
+                        // 同一条 canonical → 同一条投影。sync 专属的 setting /
+                        // order_seq / searchable_word 在下面单独补，它们不属于「这条
+                        // 消息本身」，而是本地同步簿记。
+                        let canonical =
+                            crate::canonical_inbound::CanonicalInboundMessage::from_sync_entity(
+                                server_message_id,
+                                local_message_id,
+                                channel_id,
+                                channel_type,
+                                from_uid,
+                                message_type,
+                                content.clone(),
+                                extra.clone(),
+                                pts,
+                                timestamp,
+                            );
+                        let mime_type =
+                            Self::extract_mime_type_from_json(&canonical.content, &canonical.extra);
+                        let mut input = canonical.to_upsert_input(status, mime_type);
+                        input.setting = setting;
+                        input.order_seq = order_seq;
+                        input.searchable_word = searchable_word;
+                        let from_self = current_user_id.map(|v| v == from_uid).unwrap_or(false);
+                        let may_bump = bump_unread_on_incoming
+                            && !from_self
+                            && message_type != ContentMessageType::System.as_u32() as i32;
+                        inputs.push((input, may_bump));
+                        effects.push((item, timestamp, from_self));
+                    }
+                    if inputs.is_empty() {
                         continue;
                     }
-                    // 同一条 canonical → 同一条投影。sync 专属的 setting /
-                    // order_seq / searchable_word 在下面单独补，它们不属于「这条
-                    // 消息本身」，而是本地同步簿记。
-                    let canonical =
-                        crate::canonical_inbound::CanonicalInboundMessage::from_sync_entity(
+                    let timing = actor_timing::step(actor_timing::Work::Timeline);
+                    let results = self.storage.apply_timeline_batch(inputs).await?;
+                    if timing.is_some() && results.len() > 1 {
+                        eprintln!("timeline_batch {}", results.len());
+                    }
+                    drop(timing);
+                    // Expose effects only once the whole transaction has committed.
+                    for ((input, applied), (item, timestamp, from_self)) in
+                        results.into_iter().zip(effects)
+                    {
+                        let UpsertRemoteMessageInput {
                             server_message_id,
+                            channel_id,
+                            channel_type,
                             local_message_id,
-                            channel_id,
-                            channel_type,
-                            from_uid,
                             message_type,
-                            content.clone(),
-                            extra.clone(),
-                            pts,
-                            timestamp,
-                        );
-                    let mime_type =
-                        Self::extract_mime_type_from_json(&canonical.content, &canonical.extra);
-                    let extra_for_thumb = canonical.extra.clone();
-                    let mut input = canonical.to_upsert_input(status, mime_type);
-                    input.setting = setting;
-                    input.order_seq = order_seq;
-                    input.searchable_word = searchable_word;
-                    let from_self = current_user_id.map(|v| v == from_uid).unwrap_or(false);
-                    let may_bump = bump_unread_on_incoming && !from_self
-                        && message_type != ContentMessageType::System.as_u32() as i32;
-                    let applied = self.storage.apply_timeline_message(input, may_bump).await?;
-                    let upserted = applied.message;
-                    let message_id = upserted.message_id;
-                    if let Some(peer) = applied.hydrate_peer {
-                        self.enqueue_timeline_peer(peer);
-                    }
-
-                    // Auto-download thumbnail for incoming image/video messages
-                    let is_image_or_video = message_type
-                        == i32::try_from(ContentMessageType::Image.as_u32()).unwrap_or(2)
-                        || message_type
-                            == i32::try_from(ContentMessageType::Video.as_u32()).unwrap_or(3);
-                    if is_image_or_video && !from_self {
-                        // 同样只入队。入站路径每条消息都要解析一次票据，一轮大同步灌进来
-                        // 几百条图片就是几百次串行网络往返压在 actor 上——与列表查询那处
-                        // 是同一个病。DB 的 created_at 是毫秒，回填路径要对齐同一单位。
-                        self.submit_thumbnail_download(
-                            message_id,
-                            channel_id,
-                            channel_type,
-                            timestamp,
-                            &extra_for_thumb,
-                            media_download::DownloadPriority::Background,
-                        );
-                    }
-
-                    // NewMessage is immutable. Realtime delivery and anti-entropy may overlap,
-                    // so replaying an already materialized server message must not trigger a
-                    // second entity/timeline refresh or flood the SDK broadcast channel.
-                    // Optimistic echo reconciliation is surfaced separately through
-                    // MessageSendStatusChanged below.
-                    if upserted.inserted_new {
-                        emitted.push(SdkEvent::SyncEntityChanged {
-                            entity_type: "message".to_string(),
-                            entity_id: item.entity_id.clone(),
-                            deleted: false,
-                        });
-                        emitted.push(SdkEvent::TimelineUpdated {
-                            channel_id,
-                            channel_type,
-                            message_id,
-                            // The host must distinguish a live delivery (notification +
-                            // immediate projection) from background history convergence
-                            // (coalesced reread). Treating both as the same event caused each
-                            // repaired message to be read three times across FFI.
-                            reason: timeline_reason_for_message(bump_unread_on_incoming)
-                                .to_string(),
-                        });
-                    }
-                    // 回显 vs 新消息：以 server_message_id 是否已存在本地（inserted_new）为准，
-                    // 不能用 from_self 判定——服务端代发消息（如 RP-12 资金卡片注入，sender=本人
-                    // 但本地无乐观原件）必须当新消息上抛；只有命中已有行（本地乐观发送的回显 /
-                    // 重复推送）才走 MessageSendStatusChanged 状态更新。from_self 只影响未读/提示，
-                    // 不决定消息是否进 timeline。
-                    if !upserted.inserted_new && (local_message_id > 0 || from_self) {
-                        emitted.push(SdkEvent::MessageSendStatusChanged {
-                            message_id,
                             status,
-                            server_message_id: Some(server_message_id),
-                            error_code: None,
-                        });
-                    } else if upserted.inserted_new && from_self {
-                        if inbound_logs_enabled() {
-                            eprintln!(
+                            extra: extra_for_thumb,
+                            ..
+                        } = input;
+                        let upserted = applied.message;
+                        let message_id = upserted.message_id;
+                        if let Some(peer) = applied.hydrate_peer {
+                            self.enqueue_timeline_peer(peer);
+                        }
+
+                        // Auto-download thumbnail for incoming image/video messages
+                        let is_image_or_video = message_type
+                            == i32::try_from(ContentMessageType::Image.as_u32()).unwrap_or(2)
+                            || message_type
+                                == i32::try_from(ContentMessageType::Video.as_u32()).unwrap_or(3);
+                        if is_image_or_video && !from_self {
+                            // 同样只入队。入站路径每条消息都要解析一次票据，一轮大同步灌进来
+                            // 几百条图片就是几百次串行网络往返压在 actor 上——与列表查询那处
+                            // 是同一个病。DB 的 created_at 是毫秒，回填路径要对齐同一单位。
+                            self.submit_thumbnail_download(
+                                message_id,
+                                channel_id,
+                                channel_type,
+                                timestamp,
+                                &extra_for_thumb,
+                                media_download::DownloadPriority::Background,
+                            );
+                        }
+
+                        // NewMessage is immutable. Realtime delivery and anti-entropy may overlap,
+                        // so replaying an already materialized server message must not trigger a
+                        // second entity/timeline refresh or flood the SDK broadcast channel.
+                        // Optimistic echo reconciliation is surfaced separately through
+                        // MessageSendStatusChanged below.
+                        if upserted.inserted_new {
+                            emitted.push(SdkEvent::SyncEntityChanged {
+                                entity_type: "message".to_string(),
+                                entity_id: item.entity_id.clone(),
+                                deleted: false,
+                            });
+                            emitted.push(SdkEvent::TimelineUpdated {
+                                channel_id,
+                                channel_type,
+                                message_id,
+                                // The host must distinguish a live delivery (notification +
+                                // immediate projection) from background history convergence
+                                // (coalesced reread). Treating both as the same event caused each
+                                // repaired message to be read three times across FFI.
+                                reason: timeline_reason_for_message(bump_unread_on_incoming)
+                                    .to_string(),
+                            });
+                        }
+                        // 回显 vs 新消息：以 server_message_id 是否已存在本地（inserted_new）为准，
+                        // 不能用 from_self 判定——服务端代发消息（如 RP-12 资金卡片注入，sender=本人
+                        // 但本地无乐观原件）必须当新消息上抛；只有命中已有行（本地乐观发送的回显 /
+                        // 重复推送）才走 MessageSendStatusChanged 状态更新。from_self 只影响未读/提示，
+                        // 不决定消息是否进 timeline。
+                        if !upserted.inserted_new && (local_message_id > 0 || from_self) {
+                            emitted.push(SdkEvent::MessageSendStatusChanged {
+                                message_id,
+                                status,
+                                server_message_id: Some(server_message_id),
+                                error_code: None,
+                            });
+                        } else if upserted.inserted_new && from_self {
+                            if inbound_logs_enabled() {
+                                eprintln!(
                                 "[SDK.inbound] server-authored self message surfaced as NEW: channel_id={} message_id={} server_message_id={}",
                                 channel_id, message_id, server_message_id
                             );
+                            }
                         }
                     }
                 }
@@ -8683,6 +8718,12 @@ impl State {
             }
         };
 
+        if snapshot.user_id.to_string() != uid {
+            dismantle_auth_transport(
+                self, inbound_task, event_tx, event_history, event_seq, event_history_limit,
+            ).await;
+            return Err(Error::InvalidState("restored session owner mismatch".into()));
+        }
         tracing::debug!(user_id = %snapshot.user_id, "restoring persisted session");
         let user_id = snapshot.user_id;
         let device_id = snapshot.device_id.clone();
@@ -9165,8 +9206,8 @@ impl State {
         }
         self.storage.flush_user(uid.clone()).await?;
         self.current_uid = Some(uid);
-        self.download_manager.cancel_all_scoped();
-        self.session_epoch += 1;
+        // The same handshake also restores a dropped transport. Only the
+        // explicit Authenticate command establishes a new session epoch.
         if actor_logs_enabled() {
             eprintln!("[SDK.actor] authenticate: success");
         }
@@ -10095,10 +10136,12 @@ impl State {
         target_server_message_id: u64,
         bump_unread_on_incoming: bool,
     ) -> Result<usize> {
+        let timing = actor_timing::step(actor_timing::Work::Pending);
         let pending = self
             .storage
             .list_pending_timeline_mutations(channel_id, channel_type, target_server_message_id)
             .await?;
+        drop(timing);
         let mut applied = 0usize;
         for mutation in pending {
             let event = CanonicalTimelineEvent::decode_fb(&mutation.canonical_event)
@@ -11016,29 +11059,7 @@ impl State {
                 )
                 .await?;
         }
-        // Process delivery receipts: persist + emit events
-        for (channel_id, channel_type, server_message_id, delivered_at) in delivery_receipts {
-            let local_message_id = self
-                .storage
-                .mark_message_delivered(server_message_id, delivered_at)
-                .await
-                .unwrap_or(None);
-            if let Some(message_id) = local_message_id {
-                self.pending_events.push(SdkEvent::MessageDelivered {
-                    channel_id,
-                    channel_type,
-                    message_id,
-                    server_message_id,
-                    delivered_at,
-                });
-                if inbound_logs_enabled() {
-                    eprintln!(
-                        "[SDK.delivered] message_delivered: channel_id={} message_id={} server_message_id={} delivered_at={}",
-                        channel_id, message_id, server_message_id, delivered_at
-                    );
-                }
-            }
-        }
+        self.apply_delivery_receipts(&delivery_receipts).await;
         Ok(applied)
     }
 
@@ -14177,6 +14198,7 @@ impl State {
         };
         let payload = encode_message(&request)
             .map_err(|e| Error::Serialization(format!("encode rpc request: {e}")))?;
+        let timing = actor_timing::step(actor_timing::Work::Rpc);
         let raw = self
             .request_bytes(
                 Bytes::from(payload),
@@ -14185,6 +14207,7 @@ impl State {
                 &request_context,
             )
             .await?;
+        drop(timing);
         let rpc_resp: RpcResponse = decode_message(&raw)
             .map_err(|e| Error::Serialization(format!("decode rpc response: {e}")))?;
         if rpc_resp.code != 0 {
@@ -14857,7 +14880,9 @@ impl PrivchatSdk {
             let mut deferred_scan = false;
             let rpc_timing = std::env::var_os("PRIVCHAT_RPC_TIMING").is_some();
             use actor_timing::Work;
+            let mut lookahead = None;
             let mut work_history = rpc_timing.then(actor_timing::History::default);
+            let mut rpc_log = None;
             #[allow(unused_mut)]
             let mut health_tick_enabled = true;
             // repair tick 比 health tick 快:损坏的图片/顺序应当尽快自愈,但仍然是
@@ -15007,7 +15032,7 @@ impl PrivchatSdk {
                         //
                         // 命令优先：队列里有待处理命令时不开新一轮。收敛是后台工作，
                         // 让宿主等应答（进而卡住界面）是本末倒置。
-                        if !rx.is_empty()
+                        if (lookahead.is_some() || !rx.is_empty())
                             && state.session_state == SessionState::Authenticated
                             && state.convergence_run.is_some()
                         {
@@ -15183,7 +15208,7 @@ impl PrivchatSdk {
                             state.last_anti_entropy_at = Instant::now();
                             let scan = if deferred_scan {
                                 Some(state.run_anti_entropy_once().await)
-                            } else if !rx.is_empty() {
+                            } else if lookahead.is_some() || !rx.is_empty() {
                                 None
                             } else {
                                 run_preemptible_background(
@@ -15380,9 +15405,9 @@ impl PrivchatSdk {
                             }
                         }
                     }
-                    cmd = rx.recv() => {
+                    cmd = timeline_batch::next(&mut lookahead, &mut rx) => {
                         let Some(cmd) = cmd else { break; };
-                        let _span = work_history.as_mut().map(|h| {
+                        let mut command_span = work_history.as_mut().map(|h| {
                             let kind = match &cmd {
                                 Command::InboundFrame { .. } => Work::Inbound,
                                 Command::RpcCall { queued_at, route, .. } if timeline_foreground_rpc(route) => {
@@ -15742,7 +15767,12 @@ impl PrivchatSdk {
                             "[SDK_PUSH_FRAME_RECEIVED] frame_epoch={} current_epoch={} biz_type={} payload_len={} uid={:?}",
                             epoch, state.inbound_epoch, biz_type, data.len(), state.current_uid
                         ); }
-                        match state.handle_inbound_frame_at_epoch(epoch, biz_type, data).await {
+                        let handler = state.queued_inbound(epoch, biz_type, data, &mut lookahead, &mut rx);
+                        let result = match command_span.as_mut() {
+                            Some(span) => span.inbound(handler).await,
+                            None => handler.await,
+                        };
+                        match result {
                             Ok(applied) if applied > 0 => {
                                 for evt in state.last_sync_entity_events.clone() {
                                     emit_sequenced_event(
@@ -15909,6 +15939,8 @@ impl PrivchatSdk {
                         let result = execute_authenticate_with_retry(&mut driver, need_reconnect).await;
                         drop(driver);
                         if result.is_ok() {
+                            state.download_manager.cancel_all_scoped();
+                            state.session_epoch += 1;
                             // 新 token 生效，解除 Terminal 闸门、重启 auto-reconnect。
                             // SessionState 已经在 can() 里转回 Authenticated（含 AccessTokenRefreshNeeded → Authenticated 路径）。
                             state.auth_terminal_fired = false;
@@ -16279,8 +16311,8 @@ impl PrivchatSdk {
                         };
                         if rpc_timing && foreground {
                             // Only fixed labels and numeric durations, never request data.
-                            eprintln!("timeline_rpc {} {} {}",
-                                if is_head { "head" } else { "submit" },
+                            rpc_log.get_or_insert_with(actor_timing::RpcLog::new).record(
+                                is_head,
                                 started.duration_since(queued_at).as_micros(),
                                 started.elapsed().as_micros());
                         }

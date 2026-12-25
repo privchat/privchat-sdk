@@ -1873,18 +1873,37 @@ impl LocalStore {
 
     /// Apply a received timeline row and advance the visible channel together.
     /// Publish peer hydration work only after the transaction succeeds.
-    pub(crate) fn apply_timeline_message(
-        &self,
-        uid: &str,
-        input: &UpsertRemoteMessageInput,
-        may_bump: bool,
+    #[cfg(test)]
+    fn apply_timeline_message(
+        &self, uid: &str, input: &UpsertRemoteMessageInput, may_bump: bool,
     ) -> Result<TimelineApply> {
+        Ok(self.apply_timeline_batch(uid, &[(input.clone(), may_bump)])?.remove(0))
+    }
+
+    pub(crate) fn apply_timeline_batch(
+        &self, uid: &str, rows: &[(UpsertRemoteMessageInput, bool)],
+    ) -> Result<Vec<TimelineApply>> {
+        if rows.is_empty() || rows.len() > crate::timeline_batch::LIMIT {
+            return Err(Error::InvalidState("invalid timeline batch size".into()));
+        }
         let mut conn = self.conn_for_user(uid)?;
         let tx = conn.transaction()
             .map_err(|e| Error::Storage(format!("begin timeline apply: {e}")))?;
-        let now = chrono::Utc::now().timestamp_millis();
         let current = uid.parse::<u64>().ok();
-        let message = Self::upsert_one_in_tx(&tx, input, now, current)?;
+        let mut results = Vec::with_capacity(rows.len());
+        for (input, may_bump) in rows {
+            results.push(Self::apply_timeline_row(&tx, current, input, *may_bump)?);
+        }
+        tx.commit().map_err(|e| Error::Storage(format!("commit timeline apply: {e}")))?;
+        Ok(results)
+    }
+
+    fn apply_timeline_row(
+        tx: &rusqlite::Transaction<'_>, current: Option<u64>,
+        input: &UpsertRemoteMessageInput, may_bump: bool,
+    ) -> Result<TimelineApply> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let message = Self::upsert_one_in_tx(tx, input, now, current)?;
         let channel = input.channel_id as i64;
         let kind = input.channel_type;
         let keep: Option<i64> = tx.query_row(
@@ -1935,7 +1954,6 @@ impl LocalStore {
                 hydrate_peer = peer;
             }
         }
-        tx.commit().map_err(|e| Error::Storage(format!("commit timeline apply: {e}")))?;
         Ok(TimelineApply { message, hydrate_peer })
     }
 
@@ -5464,6 +5482,32 @@ impl LocalStore {
         delivered_at: u64,
     ) -> Result<Option<u64>> {
         let conn = self.conn_for_user(uid)?;
+        Self::mark_delivery_row(&conn, server_message_id, delivered_at)
+    }
+
+    pub(crate) fn mark_delivery_batch(
+        &self, uid: &str, rows: &[(u64, u64)],
+    ) -> Result<Vec<Option<u64>>> {
+        if rows.is_empty() || rows.len() > crate::timeline_batch::LIMIT {
+            return Err(Error::InvalidState("invalid receipt batch size".into()));
+        }
+        if let [(id, at)] = rows {
+            return self.mark_message_delivered(uid, *id, *at).map(|id| vec![id]);
+        }
+        let mut conn = self.conn_for_user(uid)?;
+        let tx = conn.transaction()
+            .map_err(|e| Error::Storage(format!("begin delivery batch: {e}")))?;
+        let mut results = Vec::with_capacity(rows.len());
+        for &(id, at) in rows {
+            results.push(Self::mark_delivery_row(&tx, id, at)?);
+        }
+        tx.commit().map_err(|e| Error::Storage(format!("commit delivery batch: {e}")))?;
+        Ok(results)
+    }
+
+    fn mark_delivery_row(
+        conn: &Connection, server_message_id: u64, delivered_at: u64,
+    ) -> Result<Option<u64>> {
         // Resolve local message_id from server_message_id
         let message_row: Option<(i64, i64, i32)> = conn
             .query_row(
@@ -7752,6 +7796,39 @@ mod tests {
     }
 
     #[test]
+    fn a_late_timeline_failure_rolls_back_earlier_rows_and_their_unread_counts() {
+        let store = test_store();
+        let uid = "120001";
+        let row = |id: u64| (UpsertRemoteMessageInput {
+            server_message_id: id, pts: id as i64, order_seq: id as i64,
+            channel_id: 444, channel_type: 2, from_uid: 333, status: 2,
+            content: format!("body-{id}"), timestamp: 1700000000000 + id as i64,
+            ..Default::default()
+        }, true);
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "CREATE TRIGGER reject_late BEFORE INSERT ON message WHEN NEW.server_message_id=12
+             BEGIN SELECT RAISE(ABORT, 'reject late'); END;"
+        ).unwrap();
+        let batch = [row(11), row(12), row(13)];
+        assert!(matches!(store.apply_timeline_batch(uid, &batch),
+            Err(crate::Error::Storage(s)) if s.contains("reject late")));
+        assert!(store.get_channel_by_id(uid, 444).unwrap().is_none());
+        let conn = store.conn_for_user(uid).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM message", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER reject_late").unwrap();
+        drop(conn);
+        let first = store.apply_timeline_batch(uid, &batch).unwrap();
+        assert!(first.iter().all(|r| r.message.inserted_new));
+        let replay = store.apply_timeline_batch(uid, &batch).unwrap();
+        assert!(replay.iter().all(|r| !r.message.inserted_new));
+        let channel = store.get_channel_by_id(uid, 444).unwrap().unwrap();
+        assert_eq!(channel.unread_count, 3);
+        assert_eq!(channel.last_msg_content, "body-13");
+        let too_many = vec![row(14); crate::timeline_batch::LIMIT + 1];
+        assert!(store.apply_timeline_batch(uid, &too_many).is_err());
+    }
+
+    #[test]
     fn timeline_projection_rolls_back_message_and_replay_preserves_channel() {
         let store = test_store();
         let uid = "10004";
@@ -9644,6 +9721,14 @@ mod tests {
             .mark_message_sent(uid, message_id, 9_001, 1)
             .expect("assign server message id");
 
+        assert!(store.mark_delivery_batch(uid, &[]).is_err());
+        assert!(store.mark_delivery_batch(uid, &[(9_001,1);crate::timeline_batch::LIMIT+1]).is_err());
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "CREATE TEMP TRIGGER fail_delivery BEFORE INSERT ON message_extra
+             WHEN NEW.delivered_at=777 BEGIN SELECT RAISE(ABORT,'forced rollback'); END;"
+        ).unwrap();
+        assert!(store.mark_delivery_batch(uid,&[(9_001,222),(9_001,777)]).is_err());
+        // The rolled-back first row must not suppress the next real event.
         assert_eq!(
             store
                 .mark_message_delivered(uid, 9_001, 123)

@@ -2,12 +2,30 @@
 """Transparent TLS pass-through; only test sender downstream can be blackholed."""
 import asyncio
 import pathlib
+import re
 import sys
 
 directory = pathlib.Path(sys.argv[1])
 listen = int(sys.argv[2])
 target = int(sys.argv[3])
 armed = False
+
+
+def recovery_gate():
+    # Only the server's isolated two-Gate Raft fixture has these files.
+    # The sender goes through this proxy to Gate 0. Pin recovery to Gate 1.
+    if not (directory / "node-1" / "raft.wal").is_file():
+        return
+    ports = []
+    for node in ("gate-0", "gate-1"):
+        config = (directory / f"{node}.toml").read_text()
+        tcp = re.findall(r'^tcp = "127[.]0[.]0[.]1:([0-9]+)"$', config, re.M)
+        if len(tcp) != 1 or not 0 < int(tcp[0]) <= 65535:
+            raise RuntimeError("expected exactly one local Gate TCP listener")
+        ports.append(int(tcp[0]))
+    if ports[0] != target or ports[1] in (target, listen):
+        raise RuntimeError("fault and recovery must use distinct Gates")
+    (directory / "recovery-gate").write_text(str(ports[1]))
 
 
 async def arm():
@@ -46,6 +64,7 @@ async def handle(client_reader, client_writer):
 
 
 async def main():
+    recovery_gate()
     server = await asyncio.start_server(handle, "127.0.0.1", listen)
     (directory / "proxy-ready").touch()
     async with server:

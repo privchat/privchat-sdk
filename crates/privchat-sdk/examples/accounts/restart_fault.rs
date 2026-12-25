@@ -121,6 +121,13 @@ pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
         return Err(std::io::Error::other("recovery child failed to exit cleanly").into());
     }
 
+    if dir.join("node-1/raft.wal").is_file() {
+        let pts = await_marker(dir, "committed-pts").await?;
+        if await_marker(dir, "cross-gate-retry").await? != format!("{committed_id}|{pts}") {
+            return Err(std::io::Error::other("cross-Gate receipt mismatch").into());
+        }
+    }
+
     let bob = manager.sdk("bob")?;
     let bob_cfg = manager.account_config("bob")?;
     bob.connect().await?;
@@ -183,7 +190,11 @@ pub async fn child(mode: &str) -> BoxResult<()> {
     let endpoint = if mode == "send" {
         port("PRIVCHAT_FAULT_PROXY_PORT")?
     } else if mode == "recover" {
-        port("PRIVCHAT_TCP_PORT")?
+        if dir.join("node-1/raft.wal").is_file() {
+            std::fs::read_to_string(dir.join("recovery-gate"))?.parse()?
+        } else {
+            port("PRIVCHAT_TCP_PORT")?
+        }
     } else {
         return Err(std::io::Error::other("unknown fault child mode").into());
     };
@@ -247,7 +258,11 @@ pub async fn child(mode: &str) -> BoxResult<()> {
                 std::io::Error::other("sender learned the ACK before the injected crash").into(),
             );
         }
-        signal(&dir, "sender-pending", "")?;
+        let key = row
+            .local_message_id
+            .filter(|v| *v != 0)
+            .ok_or_else(|| std::io::Error::other("missing original client claim"))?;
+        signal(&dir, "sender-pending", key.to_string())?;
         // Parent must kill this process; graceful shutdown would miss the fault.
         std::future::pending::<()>().await;
     } else {
@@ -271,6 +286,68 @@ pub async fn child(mode: &str) -> BoxResult<()> {
             }
         })
         .await??;
+        if dir.join("recovery-gate").is_file() {
+            use privchat_protocol::rpc::{
+                routes::sync,
+                sync::{
+                    ClientSubmitRequest, ClientSubmitResponse, GetDifferenceRequest,
+                    GetDifferenceResponse, ServerDecision,
+                },
+            };
+            let key: u64 = await_marker(&dir, "sender-pending").await?.parse()?;
+            let pts: u64 = await_marker(&dir, "committed-pts").await?.parse()?;
+            let last_pts = pts
+                .checked_sub(1)
+                .ok_or_else(|| std::io::Error::other("zero PTS"))?;
+            let retry: ClientSubmitResponse = sdk
+                .rpc_call_typed(
+                    sync::SUBMIT,
+                    &ClientSubmitRequest {
+                        channel_id: f.channel_id,
+                        channel_type: DIRECT_SYNC_CHANNEL_TYPE,
+                        local_message_id: key,
+                        last_pts,
+                        command_type: "text".into(),
+                        payload: serde_json::json!({"content":f.tag,"metadata":null}),
+                        client_timestamp: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_millis() as i64,
+                        device_id: None,
+                    },
+                )
+                .await?;
+            if !matches!(retry.decision, ServerDecision::Accepted)
+                || retry.server_msg_id != Some(server_id)
+                || retry.pts != Some(pts)
+                || retry.local_message_id != key
+            {
+                return Err(std::io::Error::other("Gate 1 did not recover original claim").into());
+            }
+            let page: GetDifferenceResponse = sdk
+                .rpc_call_typed(
+                    sync::GET_DIFFERENCE,
+                    &GetDifferenceRequest {
+                        channel_id: f.channel_id,
+                        channel_type: DIRECT_SYNC_CHANNEL_TYPE,
+                        last_pts,
+                        limit: Some(2),
+                    },
+                )
+                .await?;
+            if page.has_more
+                || page.current_pts != pts
+                || page.commits.len() != 1
+                || page.commits[0].pts != pts
+                || page.commits[0].server_msg_id != server_id
+                || page.commits[0].content["content"] != f.tag
+            {
+                return Err(std::io::Error::other(
+                    "Gate 1 difference did not match original claim",
+                )
+                .into());
+            }
+            signal(&dir, "cross-gate-retry", format!("{server_id}|{pts}"))?;
+        }
         sdk.shutdown().await;
         signal(&dir, "sender-recovered", server_id.to_string())?;
     }

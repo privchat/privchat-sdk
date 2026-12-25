@@ -104,10 +104,9 @@ enum StorageCmd {
         message_id: u64,
         resp: oneshot::Sender<Result<Option<StoredMessage>>>,
     },
-    ApplyTimelineMessage {
-        input: UpsertRemoteMessageInput,
-        may_bump: bool,
-        resp: oneshot::Sender<Result<TimelineApply>>,
+    ApplyTimelineBatch {
+        rows: Vec<(UpsertRemoteMessageInput, bool)>,
+        resp: oneshot::Sender<Result<Vec<(UpsertRemoteMessageInput, TimelineApply)>>>,
     },
     UpsertRemoteMessageWithResult {
         input: UpsertRemoteMessageInput,
@@ -340,10 +339,9 @@ enum StorageCmd {
         last_read_pts: u64,
         resp: oneshot::Sender<Result<()>>,
     },
-    MarkMessageDelivered {
-        server_message_id: u64,
-        delivered_at: u64,
-        resp: oneshot::Sender<Result<Option<u64>>>,
+    MarkDeliveryBatch {
+        rows: Vec<(u64, u64)>,
+        resp: oneshot::Sender<Result<Vec<Option<u64>>>>,
     },
     SavePeerReadPts {
         channel_id: u64,
@@ -799,13 +797,12 @@ impl StorageHandle {
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
 
-    pub(crate) async fn apply_timeline_message(
+    pub(crate) async fn apply_timeline_batch(
         &self,
-        input: UpsertRemoteMessageInput,
-        may_bump: bool,
-    ) -> Result<TimelineApply> {
+        rows: Vec<(UpsertRemoteMessageInput, bool)>,
+    ) -> Result<Vec<(UpsertRemoteMessageInput, TimelineApply)>> {
         let (resp, rx) = oneshot::channel();
-        self.tx.send(StorageCmd::ApplyTimelineMessage { input, may_bump, resp })
+        self.tx.send(StorageCmd::ApplyTimelineBatch { rows, resp })
             .map_err(|_| Error::ActorClosed)?;
         rx.await.map_err(|_| Error::ActorClosed)?
     }
@@ -1445,20 +1442,13 @@ impl StorageHandle {
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
 
-    pub async fn mark_message_delivered(
-        &self,
-        server_message_id: u64,
-        delivered_at: u64,
-    ) -> Result<Option<u64>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(StorageCmd::MarkMessageDelivered {
-                server_message_id,
-                delivered_at,
-                resp: resp_tx,
-            })
+    pub(crate) async fn mark_delivery_batch(
+        &self, rows: Vec<(u64, u64)>,
+    ) -> Result<Vec<Option<u64>>> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::MarkDeliveryBatch { rows, resp })
             .map_err(|_| Error::ActorClosed)?;
-        resp_rx.await.map_err(|_| Error::ActorClosed)?
+        rx.await.map_err(|_| Error::ActorClosed)?
     }
 
     pub async fn save_peer_read_pts(
@@ -2287,8 +2277,10 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::GetMessageById { message_id, resp } => {
             with_uid!(resp, |uid| store.get_message_by_id(&uid, message_id));
         }
-        StorageCmd::ApplyTimelineMessage { input, may_bump, resp } => {
-            with_uid!(resp, |uid| store.apply_timeline_message(&uid, &input, may_bump));
+        StorageCmd::ApplyTimelineBatch { rows, resp } => {
+            with_uid!(resp, |uid| store.apply_timeline_batch(&uid, &rows).map(|applied| {
+                rows.into_iter().map(|(input, _)| input).zip(applied).collect()
+            }));
         }
         StorageCmd::UpsertRemoteMessageWithResult { input, resp } => {
             with_uid!(resp, |uid| store
@@ -2692,16 +2684,8 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
                 last_read_pts
             ));
         }
-        StorageCmd::MarkMessageDelivered {
-            server_message_id,
-            delivered_at,
-            resp,
-        } => {
-            with_uid!(resp, |uid| store.mark_message_delivered(
-                &uid,
-                server_message_id,
-                delivered_at
-            ));
+        StorageCmd::MarkDeliveryBatch { rows, resp } => {
+            with_uid!(resp, |uid| store.mark_delivery_batch(&uid, &rows));
         }
         StorageCmd::SavePeerReadPts {
             channel_id,
