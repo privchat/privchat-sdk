@@ -8050,6 +8050,16 @@ impl State {
         Duration::from_secs(self.config.connection_timeout_secs.max(1))
     }
 
+    // Zero is the wire sentinel for a missing ID. Never enqueue it and
+    // then assign a different identity during recovery.
+    fn resolve_local_message_id(&self, supplied: Option<u64>) -> Result<u64> {
+        match supplied {
+            Some(0) => Err(Error::InvalidState("local_message_id must be non-zero".into())),
+            Some(id) => Ok(id),
+            None => self.next_local_message_id(),
+        }
+    }
+
     fn next_local_message_id(&self) -> Result<u64> {
         self.snowflake
             .next_id()
@@ -16620,10 +16630,7 @@ impl PrivchatSdk {
                         let channel_type = input.channel_type;
                         let result = match state.current_uid_required() {
                             Ok(_) => {
-                                let lid = match local_message_id {
-                                    Some(id) => Ok(id),
-                                    None => state.next_local_message_id(),
-                                };
+                                let lid = state.resolve_local_message_id(local_message_id);
                                 match lid {
                                     Ok(local_message_id) => {
                                         state
@@ -16683,10 +16690,7 @@ impl PrivchatSdk {
                         let channel_type = input.channel_type;
                         let result = match state.current_uid_required() {
                             Ok(_) => {
-                                let lid = match local_message_id {
-                                    Some(id) => Ok(id),
-                                    None => state.next_local_message_id(),
-                                };
+                                let lid = state.resolve_local_message_id(local_message_id);
                                 match lid {
                                     Ok(local_message_id) => {
                                         state
@@ -17171,10 +17175,7 @@ impl PrivchatSdk {
                         let channel_type = input.channel_type;
                         let result = match state.current_uid_required() {
                             Ok(_) => {
-                                let lid = match local_message_id {
-                                    Some(id) => Ok(id),
-                                    None => state.next_local_message_id(),
-                                };
+                                let lid = state.resolve_local_message_id(local_message_id);
                                 match lid {
                                     Ok(local_message_id) => {
                                         state
@@ -25220,6 +25221,19 @@ mod tests {
         assert!(!reactions[0].is_deleted);
 
         state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_identity_rejects_zero_and_preserves_retry_keys() {
+        let (state, dir) = new_seeded_state("queued-id").await;
+        assert!(matches!(state.resolve_local_message_id(Some(0)), Err(Error::InvalidState(_))));
+        let id = state.resolve_local_message_id(None).unwrap();
+        assert_ne!(id, 0);
+        assert_eq!(state.resolve_local_message_id(Some(id)).unwrap(), id);
+        assert_eq!(state.resolve_local_message_id(Some(u64::MAX)).unwrap(), u64::MAX);
+        state.storage.shutdown();
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 
