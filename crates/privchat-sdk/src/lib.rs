@@ -2509,6 +2509,20 @@ pub struct UpsertChannelInput {
     pub peer_user_id: Option<u64>,
 }
 
+/// Local contiguous prefix and last confirmed remote head, scoped to one account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSyncSnapshot {
+    pub local_pts: u64,
+    pub server_pts: Option<u64>,
+    pub unread: i32,
+}
+
+impl ChannelSyncSnapshot {
+    pub fn needs_sync(&self) -> bool {
+        self.server_pts != Some(self.local_pts)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredChannel {
     pub channel_id: u64,
@@ -3615,6 +3629,11 @@ enum Command {
         channel_type: i32,
         resp: oneshot::Sender<Result<Option<u64>>>,
     },
+    ChannelSyncSnapshot {
+        channel_id: u64,
+        channel_type: i32,
+        resp: oneshot::Sender<Result<ChannelSyncSnapshot>>,
+    },
     GetChannelUnreadCount {
         channel_id: u64,
         channel_type: i32,
@@ -4560,6 +4579,35 @@ impl State {
         self.storage
             .kv_put(key, version.to_string().into_bytes())
             .await
+    }
+
+    async fn read_pts(&self, key: String) -> Result<Option<u64>> {
+        let Some(bytes) = self.storage.kv_get(key).await? else {
+            return Ok(None);
+        };
+        std::str::from_utf8(&bytes).ok().and_then(|v| v.trim().parse().ok())
+            .map(Some).ok_or_else(|| Error::Storage("invalid channel PTS".into()))
+    }
+
+    fn server_pts_key(channel_id: u64, channel_type: i32) -> String {
+        format!("__observed_server_pts__:{channel_type}:{channel_id}")
+    }
+
+    async fn observe_server_pts(&self, id: u64, kind: i32, pts: u64) -> Result<()> {
+        let key = Self::server_pts_key(id, kind);
+        if self.read_pts(key.clone()).await? != Some(pts) {
+            self.storage.kv_put(key, pts.to_string().into_bytes()).await?;
+        }
+        Ok(())
+    }
+
+    async fn channel_sync_snapshot(&self, id: u64, kind: i32) -> Result<ChannelSyncSnapshot> {
+        self.current_uid_required()?;
+        Ok(ChannelSyncSnapshot {
+            local_pts: self.read_pts(Self::resume_channel_pts_key(id, kind)).await?.unwrap_or(0),
+            server_pts: self.read_pts(Self::server_pts_key(id, kind)).await?,
+            unread: self.storage.get_channel_unread_count(id, kind).await?,
+        })
     }
 
     async fn load_resume_channel_pts(&self, channel_id: u64, channel_type: i32) -> Option<u64> {
@@ -9426,6 +9474,7 @@ impl State {
         let response = serde_json::from_slice(&body)
             .map_err(|e| Error::Serialization(format!("decode get_difference response: {e}")))?;
         validate_difference_page(&req, &response)?;
+        self.observe_server_pts(channel_id, channel_type, response.current_pts).await?;
         Ok(response)
     }
 
@@ -9467,6 +9516,7 @@ impl State {
             .ok_or_else(|| Error::Serialization("empty get_channel_pts data".into()))?;
         let resp: GetChannelPtsResponse = serde_json::from_slice(&body)
             .map_err(|e| Error::Serialization(format!("decode get_channel_pts response: {e}")))?;
+        self.observe_server_pts(channel_id, channel_type, resp.current_pts).await?;
         Ok(resp.current_pts)
     }
 
@@ -10369,6 +10419,9 @@ impl State {
                 .load_resume_channel_pts(channel_id, channel_type)
                 .await
                 .unwrap_or(0);
+            if let Some(&head) = remote_pts.get(&(channel_id, channel_type)) {
+                self.observe_server_pts(channel_id, channel_type, head).await?;
+            }
             observations.push(AntiEntropyObservation {
                 key: (channel_id, channel_type),
                 local_pts,
@@ -17540,6 +17593,9 @@ impl PrivchatSdk {
                         };
                         let _ = resp.send(result);
                     }
+                    Command::ChannelSyncSnapshot { channel_id, channel_type, resp } => {
+                        let _ = resp.send(state.channel_sync_snapshot(channel_id, channel_type).await);
+                    }
                     Command::GetChannelUnreadCount {
                         channel_id,
                         channel_type,
@@ -20675,6 +20731,15 @@ impl PrivchatSdk {
         resp_rx.await.map_err(|_| self.actor_channel_error())?
     }
 
+    /// No network I/O. Read all three fields in one actor turn to avoid mixing accounts.
+    pub async fn channel_sync_snapshot(&self, channel_id: u64, channel_type: i32) -> Result<ChannelSyncSnapshot> {
+        self.ensure_running()?;
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(Command::ChannelSyncSnapshot { channel_id, channel_type, resp })
+            .await.map_err(|_| self.actor_channel_error())?;
+        rx.await.map_err(|_| self.actor_channel_error())?
+    }
+
     pub async fn get_channel_unread_count(
         &self,
         channel_id: u64,
@@ -23395,6 +23460,25 @@ mod tests {
         // RPC rather than advancing its cursor from the untrusted target version.
         assert!(state.apply_entity_invalidation_push(&push("1:20")).await.is_err());
         assert!(state.load_resume_channel_pts(20, 1).await.is_none());
+        state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_unread_separate_from_contiguous_and_remote_pts() {
+        let (state, dir) = new_seeded_state("channel-pts-snapshot").await;
+        let initial = state.channel_sync_snapshot(20, 1).await.unwrap();
+        assert_eq!(initial.server_pts, None);
+        assert!(initial.needs_sync());
+        let high = (1u64 << 53) + 7;
+        state.observe_server_pts(20, 1, high).await.unwrap();
+        state.save_resume_channel_pts(20, 1, high - 1).await.unwrap();
+        let gap = state.channel_sync_snapshot(20, 1).await.unwrap();
+        assert_eq!((gap.unread, gap.local_pts, gap.server_pts), (0, high - 1, Some(high)));
+        assert!(gap.needs_sync());
+        state.save_resume_channel_pts(20, 1, high).await.unwrap();
+        assert!(!state.channel_sync_snapshot(20, 1).await.unwrap().needs_sync());
+        assert_eq!(state.channel_sync_snapshot(20, 2).await.unwrap().server_pts, None);
         state.storage.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

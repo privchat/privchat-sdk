@@ -1756,6 +1756,9 @@ pub struct ChannelSyncState {
     pub channel_id: u64,
     pub channel_type: i32,
     pub unread: i32,
+    pub local_pts: u64,
+    pub server_pts: Option<u64>,
+    pub needs_sync: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -8204,13 +8207,14 @@ impl PrivchatClient {
         channel_id: u64,
         channel_type: i32,
     ) -> Result<ChannelSyncState, PrivchatFfiError> {
-        let unread = self
-            .get_channel_unread_count(channel_id, channel_type)
-            .await?;
+        let snapshot = self.inner.channel_sync_snapshot(channel_id, channel_type).await?;
         Ok(ChannelSyncState {
             channel_id,
             channel_type,
-            unread,
+            unread: snapshot.unread,
+            local_pts: snapshot.local_pts,
+            server_pts: snapshot.server_pts,
+            needs_sync: snapshot.needs_sync(),
         })
     }
 
