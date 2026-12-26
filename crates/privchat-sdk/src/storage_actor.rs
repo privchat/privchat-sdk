@@ -453,6 +453,10 @@ enum StorageCmd {
         offset: usize,
         resp: oneshot::Sender<Result<Vec<StoredGroup>>>,
     },
+    ApplyMemberBatch {
+        changes: Vec<crate::local_store::MemberChange>,
+        resp: oneshot::Sender<Result<()>>,
+    },
     UpsertGroupMember {
         input: UpsertGroupMemberInput,
         resp: oneshot::Sender<Result<()>>,
@@ -1767,6 +1771,16 @@ impl StorageHandle {
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
 
+    pub(crate) async fn apply_member_batch(
+        &self,
+        changes: Vec<crate::local_store::MemberChange>,
+    ) -> Result<()> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ApplyMemberBatch { changes, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
     pub async fn upsert_group_member(&self, input: UpsertGroupMemberInput) -> Result<()> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
@@ -2853,6 +2867,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
             resp,
         } => {
             with_uid!(resp, |uid| store.list_groups(&uid, limit, offset));
+        }
+        StorageCmd::ApplyMemberBatch { changes, resp } => {
+            with_uid!(resp, |uid| store.apply_member_batch(&uid, &changes));
         }
         StorageCmd::UpsertGroupMember { input, resp } => {
             with_uid!(resp, |uid| store.upsert_group_member(&uid, &input));

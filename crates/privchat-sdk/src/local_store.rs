@@ -349,6 +349,13 @@ impl StoragePaths {
     }
 }
 
+pub(crate) const MEMBER_BATCH_LIMIT: usize = 64;
+
+pub(crate) enum MemberChange {
+    Upsert(UpsertGroupMemberInput),
+    Delete(u64, u64),
+}
+
 #[derive(Clone)]
 pub struct LocalStore {
     base_dir: Arc<PathBuf>,
@@ -4196,7 +4203,10 @@ impl LocalStore {
     }
 
     pub fn upsert_group_member(&self, uid: &str, input: &UpsertGroupMemberInput) -> Result<()> {
-        let conn = self.conn_for_user(uid)?;
+        Self::write_group_member(&*self.conn_for_user(uid)?, input)
+    }
+
+    fn write_group_member(conn: &Connection, input: &UpsertGroupMemberInput) -> Result<()> {
         conn.execute(
             "INSERT INTO group_member (
                 group_id, user_id, role, status, alias, is_muted, joined_at, version, updated_at
@@ -4227,13 +4237,32 @@ impl LocalStore {
     }
 
     pub fn delete_group_member(&self, uid: &str, group_id: u64, user_id: u64) -> Result<()> {
-        let conn = self.conn_for_user(uid)?;
+        Self::remove_group_member(&*self.conn_for_user(uid)?, group_id, user_id)
+    }
+
+    fn remove_group_member(conn: &Connection, group_id: u64, user_id: u64) -> Result<()> {
         conn.execute(
             "DELETE FROM group_member WHERE group_id = ?1 AND user_id = ?2",
             params![group_id as i64, user_id as i64],
         )
         .map_err(|e| Error::Storage(format!("delete group member: {e}")))?;
         Ok(())
+    }
+
+    pub(crate) fn apply_member_batch(&self, uid: &str, changes: &[MemberChange]) -> Result<()> {
+        if changes.is_empty() || changes.len() > MEMBER_BATCH_LIMIT {
+            return Err(Error::InvalidState("invalid group member batch size".into()));
+        }
+        let mut conn = self.conn_for_user(uid)?;
+        let tx = conn.transaction()
+            .map_err(|e| Error::Storage(format!("begin group member sync: {e}")))?;
+        for change in changes {
+            match change {
+                MemberChange::Upsert(input) => Self::write_group_member(&tx, input)?,
+                MemberChange::Delete(group, user) => Self::remove_group_member(&tx, *group, *user)?,
+            }
+        }
+        tx.commit().map_err(|e| Error::Storage(format!("commit group member sync: {e}")))
     }
 
     pub fn list_group_members(
@@ -9223,6 +9252,30 @@ mod tests {
         assert_eq!(row.keep_offset_y, 20);
         assert_eq!(row.draft, "hello draft");
         assert_eq!(row.draft_updated_at, 9999);
+    }
+
+    #[test]
+    fn member_batch_preserves_order_versions_and_rolls_back_as_a_unit() {
+        use super::MemberChange::{Delete, Upsert};
+        let store = test_store();
+        let uid = "10101";
+        let row = |user_id, version| Upsert(UpsertGroupMemberInput {
+            group_id: 12, user_id, version, updated_at: version, role: 0, status: 0,
+            alias: None, is_muted: false, joined_at: 1,
+        });
+        let members = || store.list_group_members(uid, 12, 100, 0).unwrap()
+            .into_iter().map(|m| (m.user_id, m.version)).collect::<Vec<_>>();
+        store.apply_member_batch(uid, &[row(1, 4), row(1, 2), row(2, 8), Delete(12, 2), row(2, 5)]).unwrap();
+        assert_eq!(members(), [(2, 5), (1, 4)]);
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "CREATE TEMP TRIGGER reject_member BEFORE INSERT ON group_member
+             WHEN NEW.user_id=3 BEGIN SELECT RAISE(ABORT,'injected'); END;"
+        ).unwrap();
+        assert!(store.apply_member_batch(uid, &[Delete(12, 2), row(1, 9), row(3, 1)]).is_err());
+        assert_eq!(members(), [(2, 5), (1, 4)]);
+        let oversized: Vec<_> = (0..=super::MEMBER_BATCH_LIMIT).map(|_| Delete(12, 1)).collect();
+        assert!(store.apply_member_batch(uid, &oversized).is_err());
+        assert_eq!(members(), [(2, 5), (1, 4)]);
     }
 
     #[test]

@@ -4193,6 +4193,7 @@ fn plan_anti_entropy_page(
 }
 
 mod actor_timing;
+mod health_probe;
 mod timeline_batch;
 
 fn timeline_foreground_rpc(route: &str) -> bool {
@@ -6974,7 +6975,14 @@ impl State {
                 }
             }
             "group_member" => {
+                use local_store::{MemberChange, MEMBER_BATCH_LIMIT};
+                // Bound each local transaction without waiting for more pushes.
+                // Do not publish events or advance the page cursor on failure.
+                let mut changes = Vec::with_capacity(items.len().min(MEMBER_BATCH_LIMIT));
                 for item in items {
+                    if changes.len() == MEMBER_BATCH_LIMIT {
+                        self.storage.apply_member_batch(std::mem::take(&mut changes)).await?;
+                    }
                     let payload = item
                         .payload
                         .clone()
@@ -6995,16 +7003,9 @@ impl State {
                         continue;
                     }
                     if item.deleted {
-                        self.storage.delete_group_member(group_id, user_id).await?;
-                        emitted.push(SdkEvent::SyncEntityChanged {
-                            entity_type: "group_member".to_string(),
-                            entity_id: item.entity_id.clone(),
-                            deleted: true,
-                        });
-                        continue;
-                    }
-                    self.storage
-                        .upsert_group_member(UpsertGroupMemberInput {
+                        changes.push(MemberChange::Delete(group_id, user_id));
+                    } else {
+                        changes.push(MemberChange::Upsert(UpsertGroupMemberInput {
                             group_id,
                             user_id,
                             role: server_role_to_local(group_member.role),
@@ -7017,13 +7018,16 @@ impl State {
                                 .updated_at
                                 .or(group_member.version)
                                 .unwrap_or(item.version as i64),
-                        })
-                        .await?;
+                        }));
+                    }
                     emitted.push(SdkEvent::SyncEntityChanged {
                         entity_type: "group_member".to_string(),
                         entity_id: item.entity_id.clone(),
-                        deleted: false,
+                        deleted: item.deleted,
                     });
+                }
+                if !changes.is_empty() {
+                    self.storage.apply_member_batch(changes).await?;
                 }
             }
             "channel" => {
@@ -8792,44 +8796,6 @@ impl State {
         }
     }
 
-    async fn probe_connection(&mut self) -> bool {
-        let transport = match self.transport.as_mut() {
-            Some(transport) => transport,
-            None => return false,
-        };
-        if !transport.is_connected().await {
-            return false;
-        }
-        let payload = match encode_message(&PingRequest {
-            timestamp: chrono::Utc::now().timestamp_millis(),
-        }) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("[SDK.actor] monitor: encode ping failed: {e}");
-                return false;
-            }
-        };
-        let options = RequestOptions::new()
-            .biz_type(MessageType::PingRequest as u8)
-            .timeout(Duration::from_secs(2));
-        match transport
-            .request_with_options(Bytes::from(payload), options)
-            .await
-        {
-            Ok(raw) => match decode_message::<PongResponse>(&raw) {
-                Ok(_) => true,
-                Err(e) => {
-                    eprintln!("[SDK.actor] monitor: decode pong failed: {e}");
-                    true
-                }
-            },
-            Err(e) => {
-                eprintln!("[SDK.actor] monitor: ping request failed: {e}");
-                false
-            }
-        }
-    }
-
     async fn connect_one(
         &self,
         ep: &ServerEndpoint,
@@ -9253,6 +9219,7 @@ impl State {
             };
             let payload = encode_message(&request)
                 .map_err(|e| Error::Serialization(format!("encode sync_entities rpc: {e}")))?;
+            let timing = actor_timing::step(actor_timing::Work::Rpc);
             let raw = self
                 .request_bytes(
                     Bytes::from(payload),
@@ -9261,6 +9228,7 @@ impl State {
                     "rpc sync_entities",
                 )
                 .await?;
+            drop(timing);
             let rpc_resp: RpcResponse = decode_message(&raw)
                 .map_err(|e| Error::Serialization(format!("decode sync_entities rpc: {e}")))?;
             if rpc_resp.code != 0 {
@@ -14876,6 +14844,7 @@ impl PrivchatSdk {
                 avatar_cache: avatar_cache::AvatarCacheManager::default(),
             };
             let mut inbound_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut probes = tokio::task::JoinSet::<health_probe::Report>::new();
             let mut health_tick = interval(Duration::from_secs(15));
             let mut deferred_scan = false;
             let rpc_timing = std::env::var_os("PRIVCHAT_RPC_TIMING").is_some();
@@ -15131,6 +15100,27 @@ impl PrivchatSdk {
                         }
                         continue;
                     }
+                    result = probes.join_next(), if !probes.is_empty() => {
+                        match result {
+                            Some(Ok(report)) if health_tick_enabled
+                                && report.lost(state.session_epoch, state.transport.as_ref())
+                                && matches!(state.session_state, SessionState::Connected | SessionState::LoggedIn | SessionState::Authenticated) =>
+                            {
+                                stop_inbound_task(&mut inbound_task).await;
+                                if let Some((from, to)) = state.apply_transport_health(false) {
+                                    emit_sequenced_event(
+                                        &actor_event_tx,
+                                        &actor_event_history,
+                                        &actor_event_seq,
+                                        event_history_limit,
+                                        SdkEvent::ConnectionStateChanged { from, to },
+                                    );
+                                }
+                            }
+                            Some(Err(e)) => tracing::warn!(error=%e, "health probe task failed"),
+                            _ => {}
+                        }
+                    }
                     _ = health_tick.tick(), if health_tick_enabled => {
                         let _span = work_history.as_mut().map(|h| h.start(Work::Health));
                         if state.session_state == SessionState::Shutdown {
@@ -15181,19 +15171,7 @@ impl PrivchatSdk {
                             state.session_state,
                             SessionState::Connected | SessionState::LoggedIn | SessionState::Authenticated
                         ) {
-                            let is_connected = state.probe_connection().await;
-                            if !is_connected {
-                                stop_inbound_task(&mut inbound_task).await;
-                                if let Some((from, to)) = state.apply_transport_health(false) {
-                                    emit_sequenced_event(
-                                        &actor_event_tx,
-                                        &actor_event_history,
-                                        &actor_event_seq,
-                                        event_history_limit,
-                                        SdkEvent::ConnectionStateChanged { from, to },
-                                    );
-                                }
-                            }
+                            health_probe::schedule(&mut probes, state.session_epoch, state.transport.as_ref());
                         }
 
                         let _ = state.cleanup_tmp_dirs_if_needed().await;
@@ -15703,7 +15681,7 @@ impl PrivchatSdk {
                         let _ = resp.send(Ok(state.last_terminal_reason.clone()));
                     }
                     Command::Ping { resp } => {
-                        let result = if state.probe_connection().await {
+                        let result = if health_probe::explicit(state.transport.as_deref()).await {
                             Ok(())
                         } else {
                             stop_inbound_task(&mut inbound_task).await;
