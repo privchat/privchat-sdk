@@ -53,3 +53,7 @@ path = "examples/qr_decode_image.rs"
 [[example]]
 name = "chunked_upload_live"
 path = "examples/chunked_upload_live.rs"
+
+[[example]]
+name = "ios_recovery"
+crate-type = ["staticlib"]
