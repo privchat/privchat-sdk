@@ -273,6 +273,23 @@ impl CanonicalInboundMessage {
         channel_type: i32,
         wire_message_type_to_i32: impl Fn(&str) -> i32,
     ) -> Self {
+        // StoredMessage extracts reply IDs from the local envelope as decimal
+        // strings. A text reply can have no other metadata at all.
+        let extra = match item.reply_to_message_id {
+            Some(id) => serde_json::json!({
+                "content": item.content,
+                "metadata": item.metadata,
+                "reply_to_message_id": id.to_string(),
+            })
+            .to_string(),
+            None => build_extra_envelope(
+                &item.content,
+                item.metadata
+                    .as_ref()
+                    .map(|m| serde_json::Value::Object(m.clone()))
+                    .as_ref(),
+            ),
+        };
         Self {
             server_message_id: item.message_id,
             local_message_id: 0,
@@ -281,13 +298,7 @@ impl CanonicalInboundMessage {
             from_uid: item.sender_id,
             message_type: wire_message_type_to_i32(&item.message_type),
             content: item.content.clone(),
-            extra: build_extra_envelope(
-                &item.content,
-                item.metadata
-                    .as_ref()
-                    .map(|m| serde_json::Value::Object(m.clone()))
-                    .as_ref(),
-            ),
+            extra,
             pts: item.message_seq.unwrap_or(0),
             // server 侧是 created_at.timestamp_millis()，已是毫秒；仍过一次归一，
             // 因为「这条路径是毫秒」属于对端实现，不该是本地的隐含假设。
@@ -368,6 +379,35 @@ impl CanonicalInboundMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_preserves_reply_without_requiring_attachment_metadata() {
+        let mut item: privchat_protocol::rpc::message::history::MessageHistoryItem =
+            serde_json::from_value(serde_json::json!({
+                "message_id": 102, "channel_id": 7, "sender_id": 3,
+                "content": "reply", "message_type": "text",
+                "timestamp": 1700000000000u64, "revoked": false,
+                "reply_to_message_id": 9007199254740993u64,
+            }))
+            .unwrap();
+        for metadata in [None, Some(serde_json::json!({"file_id": "7"}))] {
+            item.metadata = metadata.as_ref().map(|v| v.as_object().unwrap().clone());
+            let row = CanonicalInboundMessage::from_history_item(&item, 2, |_| 0);
+            let stored: privchat_protocol::message::LocalMessagePayloadEnvelope =
+                serde_json::from_str(&row.extra).unwrap();
+            assert_eq!(
+                stored.reply_to_message_id.as_deref(),
+                Some("9007199254740993")
+            );
+            assert_eq!(stored.content, "reply");
+            assert_eq!(row.metadata(), metadata);
+        }
+        item.metadata = None;
+        item.reply_to_message_id = None;
+        assert!(CanonicalInboundMessage::from_history_item(&item, 2, |_| 0)
+            .extra
+            .is_empty());
+    }
 
     /// 五条来源，一份共享 fixture，比 semantic projection。
     ///
