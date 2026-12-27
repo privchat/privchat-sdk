@@ -2659,9 +2659,23 @@ impl LocalStore {
     }
 
     pub fn upsert_channel(&self, uid: &str, input: &UpsertChannelInput) -> Result<()> {
-        let conn = self.conn_for_user(uid)?;
+        self.upsert_channel_batch(uid, std::slice::from_ref(input))
+    }
+
+    pub fn upsert_channel_batch(&self, uid: &str, rows: &[UpsertChannelInput]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn_for_user(uid)?;
+        let tx = conn.transaction()
+            .map_err(|e| Error::Storage(format!("begin channel batch: {e}")))?;
+        Self::write_channel_rows(&tx, rows)?;
+        tx.commit().map_err(|e| Error::Storage(format!("commit channel batch: {e}")))
+    }
+
+    fn write_channel_rows(conn: &Connection, rows: &[UpsertChannelInput]) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        conn.execute(
+        let mut statement = conn.prepare_cached(
             "INSERT INTO channel (
                 channel_id, channel_type, channel_name, channel_remark, avatar,
                 unread_count, top, mute, last_msg_timestamp, last_local_message_id,
@@ -2691,25 +2705,26 @@ impl LocalStore {
                     THEN 0
                     ELSE channel.is_deleted
                 END
-             WHERE excluded.version >= channel.version",
-            params![
-                input.channel_id as i64,
-                input.channel_type,
-                input.channel_name,
-                input.channel_remark,
-                input.avatar,
-                input.unread_count,
-                input.top,
-                input.mute,
-                input.last_msg_timestamp,
-                input.last_local_message_id as i64,
-                input.last_msg_content,
-                input.version,
-                now_ms,
-                input.peer_user_id.map(|v| v as i64)
-            ],
-        )
-        .map_err(|e| Error::Storage(format!("upsert channel: {e}")))?;
+             WHERE excluded.version >= channel.version"
+        ).map_err(|e| Error::Storage(format!("prepare channel upsert: {e}")))?;
+        for input in rows {
+            statement.execute(params![
+                    input.channel_id as i64,
+                    input.channel_type,
+                    input.channel_name,
+                    input.channel_remark,
+                    input.avatar,
+                    input.unread_count,
+                    input.top,
+                    input.mute,
+                    input.last_msg_timestamp,
+                    input.last_local_message_id as i64,
+                    input.last_msg_content,
+                    input.version,
+                    now_ms,
+                    input.peer_user_id.map(|v| v as i64)
+            ]).map_err(|e| Error::Storage(format!("upsert channel: {e}")))?;
+        }
         Ok(())
     }
 
@@ -4115,8 +4130,22 @@ impl LocalStore {
     }
 
     pub fn upsert_group(&self, uid: &str, input: &UpsertGroupInput) -> Result<()> {
-        let conn = self.conn_for_user(uid)?;
-        conn.execute(
+        self.upsert_group_batch(uid, std::slice::from_ref(input))
+    }
+
+    pub fn upsert_group_batch(&self, uid: &str, rows: &[UpsertGroupInput]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn_for_user(uid)?;
+        let tx = conn.transaction()
+            .map_err(|e| Error::Storage(format!("begin group batch: {e}")))?;
+        Self::write_group_rows(&tx, rows)?;
+        tx.commit().map_err(|e| Error::Storage(format!("commit group batch: {e}")))
+    }
+
+    fn write_group_rows(conn: &Connection, rows: &[UpsertGroupInput]) -> Result<()> {
+        let mut statement = conn.prepare_cached(
             "INSERT INTO \"group\" (group_id, name, avatar, owner_id, is_dismissed, created_at, version, updated_at, member_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9, 0))
              ON CONFLICT(group_id) DO UPDATE SET
@@ -4129,20 +4158,21 @@ impl LocalStore {
                 updated_at=excluded.updated_at,
                 -- member_count 为 None（?9 = NULL）时保留旧值，不被 0 冲掉
                 member_count=COALESCE(?9, \"group\".member_count)
-             WHERE excluded.version >= \"group\".version",
-            params![
-                input.group_id as i64,
-                input.name,
-                input.avatar,
-                input.owner_id.map(|v| v as i64),
-                if input.is_dismissed { 1 } else { 0 },
-                input.created_at,
-                input.version,
-                input.updated_at,
-                input.member_count
-            ],
-        )
-        .map_err(|e| Error::Storage(format!("upsert group: {e}")))?;
+             WHERE excluded.version >= \"group\".version"
+        ).map_err(|e| Error::Storage(format!("prepare group upsert: {e}")))?;
+        for input in rows {
+            statement.execute(params![
+                    input.group_id as i64,
+                    input.name,
+                    input.avatar,
+                    input.owner_id.map(|v| v as i64),
+                    if input.is_dismissed { 1 } else { 0 },
+                    input.created_at,
+                    input.version,
+                    input.updated_at,
+                    input.member_count
+            ]).map_err(|e| Error::Storage(format!("upsert group: {e}")))?;
+        }
         Ok(())
     }
 
@@ -6132,6 +6162,34 @@ mod tests {
             hex::encode(rand_bytes)
         ));
         LocalStore::open_at(dir).expect("open test store")
+    }
+
+    #[test]
+    fn entity_batches_preserve_versions_and_rollback_on_late_errors() {
+        let store = test_store();
+        let uid = "10101";
+        let group = |group_id, version| crate::UpsertGroupInput {
+            group_id, version, name: Some(format!("g{version}")), avatar: String::new(),
+            owner_id: None, is_dismissed: false, member_count: None, created_at: 1, updated_at: 2,
+        };
+        let channel = |channel_id, version| crate::UpsertChannelInput {
+            channel_id, version, channel_type: 2, channel_name: format!("c{version}"),
+            channel_remark: String::new(), avatar: String::new(), unread_count: 1, top: 0,
+            mute: 0, last_msg_timestamp: 1, last_local_message_id: 1,
+            last_msg_content: String::new(), peer_user_id: None,
+        };
+        store.upsert_group_batch(uid, &[group(1, 4), group(1, 2)]).unwrap();
+        store.upsert_channel_batch(uid, &[channel(1, 4), channel(1, 2)]).unwrap();
+        store.conn_for_user(uid).unwrap().execute_batch(
+            r#"CREATE TEMP TRIGGER fail_group BEFORE INSERT ON "group"
+               WHEN NEW.group_id=3 BEGIN SELECT RAISE(ABORT,'injected'); END;
+               CREATE TEMP TRIGGER fail_channel BEFORE INSERT ON channel
+               WHEN NEW.channel_id=3 BEGIN SELECT RAISE(ABORT,'injected'); END;"#
+        ).unwrap();
+        assert!(store.upsert_group_batch(uid, &[group(1, 8), group(3, 1)]).is_err());
+        assert!(store.upsert_channel_batch(uid, &[channel(1, 8), channel(3, 1)]).is_err());
+        assert_eq!(store.get_group_by_id(uid, 1).unwrap().unwrap().version, 4);
+        assert_eq!(store.get_channel_by_id(uid, 1).unwrap().unwrap().version, 4);
     }
 
     /// 移动端 sled 不自己刷盘：没有这条线程，写进去的数据在 App 被杀时全丢

@@ -6998,6 +6998,7 @@ impl State {
                 // `ensure_avatar_cached` on demand.
             }
             "group" => {
+                let mut rows = Vec::with_capacity(items.len());
                 for item in items {
                     let payload = item
                         .payload
@@ -7013,49 +7014,48 @@ impl State {
                     if group_id == 0 {
                         continue;
                     }
-                    self.storage
-                        .upsert_group(UpsertGroupInput {
-                            group_id,
-                            name: group_sync.name.clone().or_else(|| {
-                                Self::json_get_string(&payload, &["name", "group_name"])
-                            }),
-                            avatar: group_sync
-                                .avatar
-                                .clone()
-                                .or(group_sync.avatar_url.clone())
-                                .or_else(|| {
-                                    Self::json_get_string(&payload, &["avatar", "avatar_url"])
-                                })
-                                .unwrap_or_default(),
-                            owner_id: group_sync
-                                .owner_id
-                                .or_else(|| Self::json_get_u64(&payload, &["owner_id", "owner"])),
-                            is_dismissed: item.deleted
-                                || Self::json_get_bool(&payload, &["is_dismissed"])
-                                    .unwrap_or(false),
-                            member_count: group_sync
-                                .member_count
-                                .map(|c| c as i64)
-                                .or_else(|| Self::json_get_i64(&payload, &["member_count"])),
-                            created_at: group_sync
-                                .created_at
-                                .or_else(|| Self::json_get_i64(&payload, &["created_at"]))
-                                .unwrap_or(now_ms),
-                            version: item.version as i64,
-                            updated_at: group_sync
-                                .updated_at
-                                .or_else(|| {
-                                    Self::json_get_i64(&payload, &["updated_at", "version"])
-                                })
-                                .unwrap_or(item.version as i64),
-                        })
-                        .await?;
+                    rows.push(UpsertGroupInput {
+                        group_id,
+                        name: group_sync.name.clone().or_else(|| {
+                            Self::json_get_string(&payload, &["name", "group_name"])
+                        }),
+                        avatar: group_sync
+                            .avatar
+                            .clone()
+                            .or(group_sync.avatar_url.clone())
+                            .or_else(|| {
+                                Self::json_get_string(&payload, &["avatar", "avatar_url"])
+                            })
+                            .unwrap_or_default(),
+                        owner_id: group_sync
+                            .owner_id
+                            .or_else(|| Self::json_get_u64(&payload, &["owner_id", "owner"])),
+                        is_dismissed: item.deleted
+                            || Self::json_get_bool(&payload, &["is_dismissed"])
+                                .unwrap_or(false),
+                        member_count: group_sync
+                            .member_count
+                            .map(|c| c as i64)
+                            .or_else(|| Self::json_get_i64(&payload, &["member_count"])),
+                        created_at: group_sync
+                            .created_at
+                            .or_else(|| Self::json_get_i64(&payload, &["created_at"]))
+                            .unwrap_or(now_ms),
+                        version: item.version as i64,
+                        updated_at: group_sync
+                            .updated_at
+                            .or_else(|| {
+                                Self::json_get_i64(&payload, &["updated_at", "version"])
+                            })
+                            .unwrap_or(item.version as i64),
+                    });
                     emitted.push(SdkEvent::SyncEntityChanged {
                         entity_type: "group".to_string(),
                         entity_id: item.entity_id.clone(),
                         deleted: item.deleted,
                     });
                 }
+                self.storage.upsert_group_batch(rows).await?;
             }
             "group_member" => {
                 use local_store::{MemberChange, MEMBER_BATCH_LIMIT};
@@ -7114,6 +7114,8 @@ impl State {
                 }
             }
             "channel" => {
+                let mut seen = std::collections::HashSet::new();
+                let mut rows = Vec::with_capacity(items.len());
                 for item in items {
                     let payload = item
                         .payload
@@ -7143,6 +7145,12 @@ impl State {
                         );
                         continue;
                     };
+                    // Repeated IDs must merge against the preceding update in this page.
+                    if !seen.insert(channel_id) {
+                        self.storage.upsert_channel_batch(std::mem::take(&mut rows)).await?;
+                        seen.clear();
+                        seen.insert(channel_id);
+                    }
                     let existing = self.storage.get_channel_by_id(channel_id).await?;
                     let (last_msg_timestamp, last_msg_content, last_local_message_id) =
                         Self::resolve_channel_last_message_fields(
@@ -7177,44 +7185,43 @@ impl State {
                     let mute = channel_sync
                         .mute
                         .unwrap_or_else(|| existing.as_ref().map(|c| c.mute).unwrap_or(0));
-                    self.storage
-                        .upsert_channel(UpsertChannelInput {
-                            channel_id,
-                            channel_type,
-                            channel_name: channel_sync
-                                .channel_name
-                                .clone()
-                                .or(channel_sync.name.clone())
-                                .or_else(|| {
-                                    Self::json_get_string(&payload, &["channel_name", "name"])
-                                })
-                                .unwrap_or_default(),
-                            channel_remark: Self::json_get_string(&payload, &["channel_remark"])
-                                .unwrap_or_default(),
-                            avatar: channel_sync
-                                .avatar
-                                .clone()
-                                .or_else(|| Self::json_get_string(&payload, &["avatar"]))
-                                .unwrap_or_default(),
-                            unread_count,
-                            top,
-                            mute,
-                            last_msg_timestamp,
-                            last_local_message_id,
-                            last_msg_content,
-                            version: item.version as i64,
-                            // DM 对端：服务端仅私聊下发；None 时 upsert SQL 用 COALESCE 保留旧值
-                            peer_user_id: channel_sync
-                                .peer_user_id
-                                .or_else(|| Self::json_get_u64(&payload, &["peer_user_id"])),
-                        })
-                        .await?;
+                    rows.push(UpsertChannelInput {
+                        channel_id,
+                        channel_type,
+                        channel_name: channel_sync
+                            .channel_name
+                            .clone()
+                            .or(channel_sync.name.clone())
+                            .or_else(|| {
+                                Self::json_get_string(&payload, &["channel_name", "name"])
+                            })
+                            .unwrap_or_default(),
+                        channel_remark: Self::json_get_string(&payload, &["channel_remark"])
+                            .unwrap_or_default(),
+                        avatar: channel_sync
+                            .avatar
+                            .clone()
+                            .or_else(|| Self::json_get_string(&payload, &["avatar"]))
+                            .unwrap_or_default(),
+                        unread_count,
+                        top,
+                        mute,
+                        last_msg_timestamp,
+                        last_local_message_id,
+                        last_msg_content,
+                        version: item.version as i64,
+                        // DM 对端：服务端仅私聊下发；None 时 upsert SQL 用 COALESCE 保留旧值
+                        peer_user_id: channel_sync
+                            .peer_user_id
+                            .or_else(|| Self::json_get_u64(&payload, &["peer_user_id"])),
+                    });
                     emitted.push(SdkEvent::SyncEntityChanged {
                         entity_type: "channel".to_string(),
                         entity_id: item.entity_id.clone(),
                         deleted: item.deleted,
                     });
                 }
+                self.storage.upsert_channel_batch(rows).await?;
             }
             "channel_member" => {
                 for item in items {
@@ -22692,10 +22699,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn phase_three_scans_a_thousand_channels_from_the_head_on_each_run() {
+    async fn phase_three_scans_1025_channels_from_the_head_on_each_run() {
         let (mut state, _dir) = new_seeded_state("phase-three-pages").await;
         state.save_anti_entropy_cursor(875, 2).await.unwrap();
-        for channel_id in 1..=1000 {
+        for channel_id in 1..=1025 {
             state
                 .storage
                 .upsert_channel(super::UpsertChannelInput {
@@ -22739,7 +22746,7 @@ mod tests {
                         key,
                         local_pts: 1,
                         server_pts: match key.0 {
-                            1 | 2 | 25 | 26 | 1000 => Some(2),
+                            1 | 2 | 25 | 26 | 1000 | 1025 => Some(2),
                             27 => None,
                             _ => Some(1),
                         },
@@ -22751,8 +22758,8 @@ mod tests {
                 let (id, kind) = plan.last_consumed.unwrap();
                 state.save_anti_entropy_cursor(id, kind).await.unwrap();
             }
-            assert_eq!(visited, 1000);
-            assert_eq!(repaired, [(1, 1), (2, 2), (25, 1), (26, 2), (1000, 2)]);
+            assert_eq!(visited, 1025);
+            assert_eq!(repaired, [(1, 1), (2, 2), (25, 1), (26, 2), (1000, 2), (1025, 1)]);
             state.convergence_run = None;
             assert_eq!(state.load_anti_entropy_cursor().await, (875, 2));
         }

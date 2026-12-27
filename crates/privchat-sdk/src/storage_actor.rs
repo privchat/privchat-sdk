@@ -132,6 +132,10 @@ enum StorageCmd {
         input: UpsertChannelInput,
         resp: oneshot::Sender<Result<()>>,
     },
+    UpsertChannelBatch {
+        input: Vec<UpsertChannelInput>,
+        resp: oneshot::Sender<Result<()>>,
+    },
     GetChannelById {
         channel_id: u64,
         resp: oneshot::Sender<Result<Option<StoredChannel>>>,
@@ -434,6 +438,10 @@ enum StorageCmd {
     },
     UpsertGroup {
         input: UpsertGroupInput,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    UpsertGroupBatch {
+        input: Vec<UpsertGroupInput>,
         resp: oneshot::Sender<Result<()>>,
     },
     GetGroupById {
@@ -869,6 +877,16 @@ impl StorageHandle {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
             .send(StorageCmd::UpsertChannel {
+                input,
+                resp: resp_tx,
+            })
+            .map_err(|_| Error::ActorClosed)?;
+        resp_rx.await.map_err(|_| Error::ActorClosed)?
+    }
+    pub async fn upsert_channel_batch(&self, input: Vec<UpsertChannelInput>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(StorageCmd::UpsertChannelBatch {
                 input,
                 resp: resp_tx,
             })
@@ -1716,6 +1734,16 @@ impl StorageHandle {
             .map_err(|_| Error::ActorClosed)?;
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
+    pub async fn upsert_group_batch(&self, input: Vec<UpsertGroupInput>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(StorageCmd::UpsertGroupBatch {
+                input,
+                resp: resp_tx,
+            })
+            .map_err(|_| Error::ActorClosed)?;
+        resp_rx.await.map_err(|_| Error::ActorClosed)?
+    }
 
     pub async fn get_group_by_id(&self, group_id: u64) -> Result<Option<StoredGroup>> {
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -2312,6 +2340,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::UpsertChannel { input, resp } => {
             with_uid!(resp, |uid| store.upsert_channel(&uid, &input));
         }
+        StorageCmd::UpsertChannelBatch { input, resp } => {
+            with_uid!(resp, |uid| store.upsert_channel_batch(&uid, &input));
+        }
         StorageCmd::GetChannelById { channel_id, resp } => {
             with_uid!(resp, |uid| store.get_channel_by_id(&uid, channel_id));
         }
@@ -2809,6 +2840,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::UpsertGroup { input, resp } => {
             with_uid!(resp, |uid| store.upsert_group(&uid, &input));
+        }
+        StorageCmd::UpsertGroupBatch { input, resp } => {
+            with_uid!(resp, |uid| store.upsert_group_batch(&uid, &input));
         }
         StorageCmd::GetGroupById { group_id, resp } => {
             with_uid!(resp, |uid| store.get_group_by_id(&uid, group_id));
