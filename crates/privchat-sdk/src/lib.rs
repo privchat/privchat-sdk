@@ -4078,6 +4078,11 @@ struct ResumeRunStats {
     channel_failures: usize,
 }
 
+enum ConvergenceRun {
+    Bootstrap,
+    Resume(ResumeRunStats),
+}
+
 impl SessionState {
     fn can(self, action: Action) -> std::result::Result<SessionState, Error> {
         match (self, action) {
@@ -4316,9 +4321,9 @@ struct State {
     /// periodic batch-PTS comparison repairs missed pushes without scanning
     /// every channel on every tick.
     last_anti_entropy_at: Instant,
-    /// Phase 3 后台收敛：`Some(stats)` = 有一轮在进行中。
+    /// Phase 3 后台收敛：`Some(run)` = 有一轮在进行中。
     /// 切账号 / 登出 / shutdown 置 `None` —— 这就是「可取消」。
-    convergence_run: Option<ResumeRunStats>,
+    convergence_run: Option<ConvergenceRun>,
     /// 本轮 resume 的归因 id。
     ///
     /// 没有它就只能拿全量日志的汇总去猜单次启动的构成 —— 不同用户、不同轮次
@@ -5499,6 +5504,7 @@ impl State {
     /// 注意顺序：先撤销自动重连意图，再推进 epoch 作废在途帧，最后清数据——
     /// 反过来做的话，清完的结构会被仍在运行的旧任务重新写脏。
     fn reset_session_scoped_state(&mut self, now_ms: i64) {
+        self.convergence_run = None;
         self.should_auto_reconnect = false;
         self.reset_reconnect_backoff();
         self.auth_terminal_fired = false;
@@ -10621,13 +10627,18 @@ impl State {
         );
         // stats 交给 Phase 3：ResumeSyncCompleted 只在真正全量收敛后发一次。
         // 在这里发过一次是漏删——那会让宿主以为整轮结束，而收敛才刚开始。
-        self.convergence_run = Some(stats);
-        const CONVERGENCE_START_GRACE_MS: i64 = 5_000;
-        self.sync_coordinator.schedule_convergence(
+        self.schedule_channel_convergence(
+            ConvergenceRun::Resume(stats),
             chrono::Utc::now().timestamp_millis(),
-            CONVERGENCE_START_GRACE_MS,
         );
         Ok(())
+    }
+
+    fn schedule_channel_convergence(&mut self, run: ConvergenceRun, now_ms: i64) {
+        const CONVERGENCE_START_GRACE_MS: i64 = 5_000;
+        self.convergence_run = Some(run);
+        self.sync_coordinator
+            .schedule_convergence(now_ms, CONVERGENCE_START_GRACE_MS);
     }
 
     async fn full_rebuild_required(&self) -> bool {
@@ -11196,6 +11207,12 @@ impl State {
 
         self.hydrate_system_channel_messages_from_history().await?;
 
+        // Entity snapshots and read cursors do not establish contiguous timeline PTS.
+        // Schedule the same bounded repair as resume, outside the readiness path.
+        self.schedule_channel_convergence(
+            ConvergenceRun::Bootstrap,
+            chrono::Utc::now().timestamp_millis(),
+        );
         Ok(())
     }
 
@@ -15094,10 +15111,13 @@ impl PrivchatSdk {
                                 // 用「本页修了 0 条」判定会在扫到第一页干净数据时就
                                 // 过早宣布完成，后面的频道再也不会被检查。
                                 Ok(page) if page.is_converged() => {
-                                    if let Some(stats) = state.convergence_run.take() {
+                                    if let Some(run) = state.convergence_run.take() {
+                                        let origin = match &run {
+                                            ConvergenceRun::Bootstrap => "[SDK.bootstrap]".to_string(),
+                                            ConvergenceRun::Resume(_) => format!("[SDK.resume] run={}", state.resume_run_id),
+                                        };
                                         println!(
-                                            "[SDK.resume] run={} phase=3 converged scanned={} channels_repaired={} messages_applied={}",
-                                            state.resume_run_id,
+                                            "{origin} phase=3 converged scanned={} channels_repaired={} messages_applied={}",
                                             page.page_scanned,
                                             page.channels_repaired,
                                             page.messages_applied
@@ -15108,7 +15128,9 @@ impl PrivchatSdk {
                                         );
                                         // 全量收敛完成才发 ResumeSyncCompleted —— 保持它
                                         // 「这一轮全做完了」的原始语义。
-                                        state.queue_resume_completed(stats);
+                                        if let ConvergenceRun::Resume(stats) = run {
+                                            state.queue_resume_completed(stats);
+                                        }
                                     }
                                 }
                                 Ok(page) => {
@@ -22478,6 +22500,22 @@ mod tests {
         timeline_reason_for_message, AntiEntropyObservation, AntiEntropyPage,
     };
     use crate::sync_coordinator::{Readiness, SyncRunKind};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bootstrap_pts_repair_is_deferred_and_scoped_to_the_owner() {
+        let (mut state, _dir) = new_seeded_state("bootstrap-pts").await;
+        state
+            .sync_coordinator
+            .begin(SyncRunKind::Bootstrap, 0)
+            .unwrap();
+        state.schedule_channel_convergence(super::ConvergenceRun::Bootstrap, 100);
+        state.sync_coordinator.complete(SyncRunKind::Bootstrap, 101);
+        assert_eq!(state.sync_coordinator.snapshot().readiness, Readiness::Ready);
+        assert!(!state.sync_coordinator.convergence_retry_ready(5099));
+        assert!(state.sync_coordinator.convergence_retry_ready(5100));
+        assert!(state.reset_if_owner_changed("20002", 5101));
+        assert!(state.convergence_run.is_none());
+    }
 
     #[test]
     fn latest_window_hydration_is_not_inferred_from_local_row_count() {
