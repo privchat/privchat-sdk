@@ -4097,6 +4097,12 @@ impl ConvergenceRun {
     }
 }
 
+// Limit the start rate of successive cached repairs. Time in the network and
+// local store already counts towards the interval. Do not accumulate tick debt.
+fn cached_repair_delay(elapsed: Duration) -> Duration {
+    Duration::from_millis(4).saturating_sub(elapsed)
+}
+
 impl SessionState {
     fn can(self, action: Action) -> std::result::Result<SessionState, Error> {
         match (self, action) {
@@ -15230,6 +15236,7 @@ impl PrivchatSdk {
                             // return to the command loop instead of making the UI wait for the
                             // background network timeout. `notify_one` retains a permit across
                             // the check/start race above.
+                            let repair_started = Instant::now();
                             let convergence = run_preemptible_background(
                                 &foreground_wakeup_actor,
                                 state.run_anti_entropy_once(),
@@ -15270,7 +15277,7 @@ impl PrivchatSdk {
                                     // Preserve page query spacing and yield to the actor
                                     // select loop after every single-channel difference.
                                     if cached_bootstrap && page.deferred > 0 && page.channels_repaired == 1 {
-                                        convergence_tick.reset_after(Duration::from_millis(4));
+                                        convergence_tick.reset_after(cached_repair_delay(repair_started.elapsed()));
                                     }
                                     // unknown 不为零也要出声：那是异常规模指标
                                     if page.stale_found > 0
@@ -22614,6 +22621,15 @@ mod tests {
         timeline_reason_for_message, AntiEntropyObservation, AntiEntropyPage,
     };
     use crate::sync_coordinator::{Readiness, SyncRunKind};
+
+    #[test]
+    fn cached_repair_counts_work_time_without_banking_missed_ticks() {
+        use super::cached_repair_delay;
+        assert_eq!(cached_repair_delay(Duration::ZERO), Duration::from_millis(4));
+        assert_eq!(cached_repair_delay(Duration::from_micros(1500)), Duration::from_micros(2500));
+        assert_eq!(cached_repair_delay(Duration::from_millis(4)), Duration::ZERO);
+        assert_eq!(cached_repair_delay(Duration::from_secs(1)), Duration::ZERO);
+    }
 
     #[test]
     fn faster_bootstrap_keeps_resume_and_metered_backoff() {
