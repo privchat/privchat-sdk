@@ -1645,6 +1645,7 @@ async fn trigger_forced_logout(
     state.reset_reconnect_backoff();
     // 强制登出（token terminal / 被踢）→ 清订阅注册表，避免跨账号 replay 泄漏。
     state.active_subscriptions.clear();
+    state.subscription_lru.clear();
 
     state.last_terminal_reason = Some(TerminalReason {
         code,
@@ -4388,6 +4389,7 @@ struct State {
     /// 掉线重连后必须 replay：否则服务端 subscribe_manager 已随旧会话清空，客户端不再收到
     /// 该频道的 presence_changed / typing / room 广播。presence 与订阅严格绑定的客户端侧基础。
     active_subscriptions: HashMap<(u64, u8), Option<String>>,
+    subscription_lru: VecDeque<(u64, u8)>,
     presence_cache: Arc<StdMutex<HashMap<u64, PresenceStatus>>>,
     event_tx: Option<broadcast::Sender<SdkEvent>>,
     event_history: Option<Arc<StdMutex<VecDeque<SequencedSdkEvent>>>>,
@@ -5379,6 +5381,7 @@ impl State {
             self.invalidate_channel_cache(channel_id, channel_type);
             return;
         }
+        let supplied = messages.len();
         let max_messages = usize::from(config.max_messages.max(1));
         if messages.len() > max_messages {
             messages.truncate(max_messages);
@@ -5396,6 +5399,7 @@ impl State {
                 }
             }
         }
+        let has_more_before = has_more_before || deque.len() < supplied;
         let key = Self::cache_key(channel_id, channel_type);
         self.evict_channel_cache(key);
         self.channel_cache_total_bytes = self.channel_cache_total_bytes.saturating_add(bytes);
@@ -5425,6 +5429,10 @@ impl State {
         let key = Self::cache_key(channel_id, channel_type);
         let entry = self.channel_message_cache.get(&key)?;
         let cap = limit.max(1);
+        // A narrow previous read or a memory-budget trim cannot satisfy a wider query.
+        if entry.has_more_before && entry.messages.len() < cap {
+            return None;
+        }
         let mut messages: Vec<StoredMessage> = entry.messages.iter().take(cap).cloned().collect();
         if messages.is_empty() {
             return None;
@@ -5535,6 +5543,7 @@ impl State {
         self.sync_coordinator.reset(now_ms);
 
         self.active_subscriptions.clear();
+        self.subscription_lru.clear();
         self.clear_presence_cache();
         self.room_seen_msg_ids.clear();
 
@@ -10280,7 +10289,14 @@ impl State {
             if response.commits.is_empty() {
                 break;
             }
-            for commit in response.commits.iter() {
+            for (index, commit) in response.commits.iter().enumerate() {
+                // A foreground read can cancel a deep page. Persist only the
+                // already-applied prefix, never the commit we are about to apply.
+                if index != 0 && index % 32 == 0 {
+                    let through = response.commits[index - 1].pts;
+                    self.save_resume_channel_pts(channel_id, channel_type, through)
+                        .await?;
+                }
                 if self
                     .defer_canonical_mutation_if_target_missing(commit)
                     .await?
@@ -11733,6 +11749,23 @@ impl State {
         Ok(())
     }
 
+    fn subscription_victim(&self, key: (u64, u8)) -> Result<Option<(u64, u8)>> {
+        if self.active_subscriptions.len() < 32 || self.active_subscriptions.contains_key(&key) {
+            return Ok(None);
+        }
+        self.subscription_lru.front().copied().map(Some).ok_or_else(|| {
+            Error::InvalidState("subscription capacity reserved by ticketed rooms".into())
+        })
+    }
+
+    fn remember_subscription(&mut self, key: (u64, u8), token: Option<String>) {
+        self.subscription_lru.retain(|old| *old != key);
+        if token.as_deref().unwrap_or_default().is_empty() {
+            self.subscription_lru.push_back(key);
+        }
+        self.active_subscriptions.insert(key, token);
+    }
+
     /// 订阅频道事件（typing / presence 等状态事件通过此通道接收）
     /// token: 可选，Room 类型订阅时传入业务 API 签发的 ticket（JWT）
     async fn subscribe_channel(
@@ -11741,6 +11774,10 @@ impl State {
         channel_type: u8,
         token: Option<String>,
     ) -> Result<()> {
+        // Serialized by the actor. Never reuse a slot before the unsubscribe ACK.
+        if let Some((id, kind)) = self.subscription_victim((channel_id, channel_type))? {
+            self.unsubscribe_channel(id, kind).await?;
+        }
         let timeout = self.timeout();
         let req = SubscribeRequest {
             setting: 0,
@@ -11769,8 +11806,7 @@ impl State {
             )));
         }
         // 记入 desired-subscription 注册表，供重连后 replay（presence/typing 恢复的基础）。
-        self.active_subscriptions
-            .insert((channel_id, channel_type), token);
+        self.remember_subscription((channel_id, channel_type), token);
         Ok(())
     }
 
@@ -11843,6 +11879,7 @@ impl State {
         // 从 desired-subscription 注册表移除：重连后不再 replay 该频道。
         self.active_subscriptions
             .remove(&(channel_id, channel_type));
+        self.subscription_lru.retain(|key| *key != (channel_id, channel_type));
         Ok(())
     }
 
@@ -14955,6 +14992,7 @@ impl PrivchatSdk {
                 cache_miss_count: 0,
                 pending_prelogin_inbound_frames: Vec::new(),
                 active_subscriptions: HashMap::new(),
+                subscription_lru: VecDeque::new(),
                 presence_cache: actor_presence_cache,
                 event_tx: Some(actor_event_tx.clone()),
                 event_history: Some(actor_event_history.clone()),
@@ -14984,7 +15022,7 @@ impl PrivchatSdk {
             // repair tick 比 health tick 快:损坏的图片/顺序应当尽快自愈,但仍然是
             // **后台**节奏——读路径只入队,一次 tick 最多处理 REPAIR_BATCH_LIMIT 条。
             let mut repair_tick = interval(Duration::from_secs(2));
-            let mut convergence_tick = interval(Duration::from_millis(100));
+            let mut convergence_tick = interval(Duration::from_millis(25));
             convergence_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
             // Burst（默认）会把错过的 tick 补齐：后台收敛一轮跑几秒（429 会话账号每页
             // 要 200 次本地读 + 一次批量 RPC + 最多 8 个 difference），错过的 tick 于是
@@ -15131,6 +15169,9 @@ impl PrivchatSdk {
                         let _span = work_history.as_mut().map(|h| h.start(Work::Repair));
                         if state.network_hint == NetworkHint::Cellular {
                             convergence_tick.reset_after(Duration::from_millis(300));
+                        } else if state.convergence_run.as_ref().is_some_and(|scan| scan.pending.is_empty()) {
+                            // Rate-limit new PTS queries. Drain cached work in shorter, interruptible slices.
+                            convergence_tick.reset_after(Duration::from_millis(100));
                         }
                         // Phase 3 后台收敛：一次一小批 stale 频道（run_anti_entropy_once
                         // 内部用 batch_get_channel_pts 批量比对 + WiFi/蜂窝预算）。
@@ -15770,6 +15811,7 @@ impl PrivchatSdk {
                             // 显式 disconnect（should_auto_reconnect=false，终态）→ 清订阅注册表，
                             // 不再 replay（重连/重登录会重新订阅）。
                             state.active_subscriptions.clear();
+                            state.subscription_lru.clear();
                             state.session_state = SessionState::New;
                             emit_sequenced_event(
                                 &actor_event_tx,
@@ -22542,6 +22584,7 @@ mod tests {
             event_history_limit: 0,
             pending_media_jobs: Arc::new(StdMutex::new(HashMap::new())),
             active_subscriptions: HashMap::new(),
+            subscription_lru: VecDeque::new(),
             avatar_cache: crate::avatar_cache::AvatarCacheManager::default(),
             repair_queue: std::collections::VecDeque::new(),
             peer_hydration_queue: std::collections::VecDeque::new(),
@@ -22573,6 +22616,37 @@ mod tests {
         assert!(state.sync_coordinator.convergence_retry_ready(5100));
         assert!(state.reset_if_owner_changed("20002", 5101));
         assert!(state.convergence_run.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wider_timeline_reads_bypass_partial_and_trimmed_cache_entries() {
+        let (mut state, _dir) = new_seeded_state("cache-width").await;
+        state.message_cache_policy = super::MessageCachePolicy::default();
+        let row = super::attachment_wire_caption_tests::attachment_row("");
+        state.store_channel_cache(10, 1, vec![row.clone(); 40], true);
+        assert!(state.snapshot_from_cache(10, 1, 40, 0).is_some());
+        assert!(state.snapshot_from_cache(10, 1, 213, 0).is_none());
+        state.store_channel_cache(10, 1, vec![row.clone(); 207], false);
+        assert!(state.snapshot_from_cache(10, 1, 213, 0).is_none());
+        state.store_channel_cache(10, 1, vec![row; 40], false);
+        assert!(state.snapshot_from_cache(10, 1, 213, 0).is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscription_pressure_respects_recency_and_room_tickets() {
+        let (mut state, _dir) = new_seeded_state("subscription-pressure").await;
+        state.remember_subscription((1, 3), Some("ticket".into()));
+        for id in 1..=31 {
+            state.remember_subscription((id, 2), None);
+        }
+        state.remember_subscription((1, 2), None);
+        assert_eq!(state.subscription_victim((1, 2)).unwrap(), None);
+        assert_eq!(state.subscription_victim((32, 2)).unwrap(), Some((2, 2)));
+        assert_eq!(state.active_subscriptions.len(), 32);
+        for id in 1..=31 {
+            state.remember_subscription((id, 2), Some("ticket".into()));
+        }
+        assert!(state.subscription_victim((32, 2)).is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -28723,7 +28797,7 @@ mod attachment_wire_caption_tests {
         assert_eq!(metadata["image_url"], "https://cdn.example/original.webp");
     }
 
-    fn attachment_row(extra: &str) -> StoredMessage {
+    pub(super) fn attachment_row(extra: &str) -> StoredMessage {
         StoredMessage {
             message_id: 1,
             server_message_id: None,
