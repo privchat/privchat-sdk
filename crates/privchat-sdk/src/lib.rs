@@ -15589,6 +15589,7 @@ impl PrivchatSdk {
                             | Command::ListMessages { .. }
                             | Command::QueryTimelineSnapshot { .. }
                             | Command::FetchChannelHistory { .. }
+                            | Command::FetchMessagesAround { .. }
                         ) {
                             acknowledge_foreground_read(&foreground_wakeup_actor).await;
                         }
@@ -20473,6 +20474,8 @@ impl PrivchatSdk {
         after_limit: Option<u32>,
     ) -> Result<privchat_protocol::rpc::message::history::MessageHistoryAroundResponse> {
         self.ensure_running()?;
+        // A jump to a missing anchor is a foreground read, just like older history.
+        self.foreground_wakeup.notify_one();
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
             .send(Command::FetchMessagesAround {
@@ -22757,6 +22760,37 @@ mod tests {
         assert!(super::timeline_foreground_rpc(sync::SUBMIT));
         assert!(!super::timeline_foreground_rpc(sync::BATCH_GET_CHANNEL_PTS));
         assert!(!super::timeline_foreground_rpc(sync::GET_DIFFERENCE));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn around_foreground_read_signals_and_releases_background_work() {
+        let (sdk, dir) = new_seeded_sdk("around-wakeup").await;
+        let (entered, held) = tokio::sync::oneshot::channel();
+        let (release, barrier) = tokio::sync::oneshot::channel();
+        sdk.tx.send(super::Command::HoldActorForLocalReadTest {
+            entered,
+            release: barrier,
+        }).await.unwrap();
+        held.await.unwrap();
+        {
+            let read = sdk.fetch_messages_around(5, 2, 42, None, None);
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                _ = &mut read => panic!("actor still held"),
+                _ = tokio::task::yield_now() => {}
+            }
+            let signal = &sdk.foreground_wakeup;
+            assert!(run_preemptible_background(signal, std::future::ready(())).await.is_none());
+            // Also exercise a retained permit when no repair task is running.
+            signal.notify_one();
+            release.send(()).unwrap();
+            assert!(read.await.is_err()); // Offline fixture.
+            assert!(run_preemptible_background(signal, std::future::ready(())).await.is_some());
+        }
+        sdk.shutdown().await;
+        drop(sdk);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
