@@ -11495,12 +11495,11 @@ impl State {
     /// detach 与 clear 共用的那半段：停掉会话作用域内的活动，回到 Connected。
     /// 两条路径必须拆得一模一样，只在"动不动盘"上分叉——分叉点越少越不会走偏。
     fn teardown_session_for_handover(&mut self, now_ms: i64) {
-        self.download_manager.cancel_all_scoped();
-        self.should_auto_reconnect = false;
-        self.reset_reconnect_backoff();
+        // Once detached, current_uid becomes None. The next authenticate
+        // cannot detect an owner change, so invalidate the previous owner's
+        // timeline cache and in-flight work before dropping that identity.
+        self.reset_session_scoped_state(now_ms);
         self.bootstrap_completed = false;
-        self.convergence_run = None;
-        self.sync_coordinator.reset(now_ms);
         self.pending_events.push(SdkEvent::SyncStateChanged {
             state: self.sync_coordinator.snapshot(),
         });
@@ -26028,6 +26027,10 @@ mod tests {
         let (mut state, dir) = new_seeded_state("detach-keeps-snapshot").await;
         state.current_uid = Some("10001".to_string());
 
+        let epoch = state.inbound_epoch;
+        let key = State::cache_key(42, 1);
+        state.channel_cache_generation.insert(key, 7);
+        state.channel_cache_lru.push_back(key);
         state
             .detach_current_session(1_710_400_000_000)
             .await
@@ -26037,6 +26040,10 @@ mod tests {
             state.current_uid, None,
             "必须摘掉活跃账号，否则下一次 connect 又拿旧 token 去握手"
         );
+        assert_ne!(state.inbound_epoch, epoch);
+        assert!(state.channel_cache_generation.is_empty());
+        assert!(state.channel_cache_lru.is_empty());
+        assert!(state.channel_message_cache.is_empty());
         let snapshot = state
             .storage
             .load_session("10001".to_string())
