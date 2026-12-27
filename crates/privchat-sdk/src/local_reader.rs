@@ -108,6 +108,28 @@ impl LocalReader {
             })
             .await
     }
+    pub(crate) async fn messages_around(
+        &self,
+        channel_id: u64,
+        channel_type: i32,
+        anchor: u64,
+        before: usize,
+        after: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        self.storage
+            .read_scoped(self.owner_uid.clone(), move |store, uid| {
+                // Validate the current owner and bootstrap in the same storage
+                // turn as the query, including when a reader outlives its account.
+                if !store.load_bootstrap_completed(uid)? {
+                    return Err(Error::InvalidState(
+                        "run_bootstrap_sync required before local-first operations".into(),
+                    ));
+                }
+                store.list_messages_around(uid, channel_id, channel_type, anchor, before, after)
+            })
+            .await
+    }
+
     pub async fn message_extra(&self, id: u64) -> Result<Option<StoredMessageExtra>> {
         self.storage
             .read_scoped(self.owner_uid.clone(), move |s, u| {
@@ -196,6 +218,33 @@ mod tests {
                 },
             )
             .unwrap();
+        for pts in [3_i64, 1, 2] {
+            store
+                .upsert_remote_message_with_result(
+                    "10001",
+                    &UpsertRemoteMessageInput {
+                        server_message_id: 99500 + pts as u64,
+                        local_message_id: 0,
+                        channel_id: 5,
+                        channel_type: 2,
+                        timestamp: 1_700_000_100_000 + pts,
+                        from_uid: 20001,
+                        message_type: 1,
+                        content: format!("{{\"content\":\"w{}\"}}", pts),
+                        status: 2,
+                        pts,
+                        setting: 0,
+                        order_seq: pts,
+                        searchable_word: String::new(),
+                        extra: String::new(),
+                        mime_type: None,
+                        revoked: false,
+                        timestamp_precision: crate::canonical_inbound::TimePrecision::Milliseconds,
+                    },
+                )
+                .expect("upsert");
+        }
+
         drop(store);
         let mut config = PrivchatConfig::default();
         config.data_dir = dir.display().to_string();
@@ -219,6 +268,17 @@ mod tests {
             reader.groups(10, 0).await.unwrap();
             reader.messages(5, 2, 10, 0).await.unwrap();
             reader.group_members(5, 9, 0).await.unwrap();
+            assert!(matches!(
+                sdk.list_messages_around(5, 2, 99502, 1, 1).await,
+                Err(Error::InvalidState(_))
+            ));
+            reader.storage.set_bootstrap_completed("10001".into(), true).await.unwrap();
+            let rows = sdk.list_messages_around(5, 2, 99502, 1, 1).await.unwrap();
+            assert_eq!(
+                rows.iter().filter_map(|row| row.server_message_id).collect::<Vec<_>>(),
+                vec![99501, 99502, 99503]
+            );
+            assert!(sdk.list_messages_around(5, 2, 99999, 1, 1).await.unwrap().is_empty());
         })
         .await;
         reader
@@ -230,6 +290,10 @@ mod tests {
             reader.friends(10, 0).await.is_err(),
             "old reader must never read another account"
         );
+        assert!(matches!(
+            reader.messages_around(5, 2, 99502, 1, 1).await,
+            Err(Error::InvalidState(reason)) if reason == "local reader account changed"
+        ));
         let _ = release_tx.send(());
         sdk.shutdown().await;
         assert!(reads.is_ok(), "local reads did not finish while the network actor was held");

@@ -3460,14 +3460,6 @@ enum Command {
         offset: usize,
         resp: oneshot::Sender<Result<Vec<StoredMessage>>>,
     },
-    ListMessagesAround {
-        channel_id: u64,
-        channel_type: i32,
-        anchor_server_message_id: u64,
-        before_limit: usize,
-        after_limit: usize,
-        resp: oneshot::Sender<Result<Vec<StoredMessage>>>,
-    },
     QueryTimelineSnapshot {
         channel_id: u64,
         channel_type: i32,
@@ -15595,7 +15587,6 @@ impl PrivchatSdk {
                         if matches!(&cmd,
                             Command::ResumeChannelDifference { .. }
                             | Command::ListMessages { .. }
-                            | Command::ListMessagesAround { .. }
                             | Command::QueryTimelineSnapshot { .. }
                             | Command::FetchChannelHistory { .. }
                         ) {
@@ -17017,31 +17008,6 @@ impl PrivchatSdk {
                                 }
                             }
                         }
-                        let _ = resp.send(result);
-                    }
-                    Command::ListMessagesAround {
-                        channel_id,
-                        channel_type,
-                        anchor_server_message_id,
-                        before_limit,
-                        after_limit,
-                        resp,
-                    } => {
-                        let result = match state.current_uid_required() {
-                            Ok(_) => {
-                                state
-                                    .storage
-                                    .list_messages_around(
-                                        channel_id,
-                                        channel_type,
-                                        anchor_server_message_id,
-                                        before_limit,
-                                        after_limit,
-                                    )
-                                    .await
-                            }
-                            Err(e) => Err(e),
-                        };
                         let _ = resp.send(result);
                     }
                     Command::QueryTimelineSnapshot {
@@ -19942,21 +19908,20 @@ impl PrivchatSdk {
         before_limit: usize,
         after_limit: usize,
     ) -> Result<Vec<StoredMessage>> {
-        self.ensure_running()?;
-        self.foreground_wakeup.notify_one();
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(Command::ListMessagesAround {
+        // A completed around RPC already committed the window. Do not queue its
+        // local read behind unrelated network requests from another window.
+        let reader = self.local_reader().await?.ok_or_else(|| {
+            Error::InvalidState("current user is not set; login/authenticate required".into())
+        })?;
+        reader
+            .messages_around(
                 channel_id,
                 channel_type,
                 anchor_server_message_id,
                 before_limit,
                 after_limit,
-                resp: resp_tx,
-            })
+            )
             .await
-            .map_err(|_| self.actor_channel_error())?;
-        resp_rx.await.map_err(|_| self.actor_channel_error())?
     }
 
     pub async fn query_timeline_snapshot(
