@@ -4082,6 +4082,9 @@ struct ResumeRunStats {
 // repair cursor was persisted halfway through an earlier session.
 struct ConvergenceScan {
     run: ConvergenceRun,
+    // Only the unconsumed suffix of one batch. Never advance it before
+    // difference application succeeds: foreground work can cancel a slice.
+    pending: Vec<AntiEntropyObservation>,
     cursor: (u64, i32),
 }
 
@@ -10391,10 +10394,18 @@ impl State {
         let (after_channel_id, after_channel_type) = self.load_anti_entropy_cursor().await;
         // 从头开始扫的这一轮，是否已经走完一整圈
         let mut cycle_completed = false;
-        let mut channels = self
-            .storage
-            .list_channel_identifiers_after(after_channel_id, after_channel_type, PAGE_SIZE)
-            .await?;
+        let cached = self
+            .convergence_run
+            .as_ref()
+            .map(|scan| scan.pending.clone())
+            .filter(|page| !page.is_empty());
+        let from_cache = cached.is_some();
+        let mut channels = match &cached {
+            Some(page) => page.iter().map(|row| row.key).collect(),
+            None => self.storage
+                .list_channel_identifiers_after(after_channel_id, after_channel_type, PAGE_SIZE)
+                .await?,
+        };
         if channels.is_empty() && after_channel_id != 0 && self.convergence_run.is_none() {
             // 游标走到末尾又绕回开头 = 完整扫过一圈
             cycle_completed = true;
@@ -10417,37 +10428,52 @@ impl State {
             });
         }
 
-        let remote = self.batch_get_channel_pts(channels.clone()).await?;
-        let remote_pts: HashMap<(u64, i32), u64> = remote
-            .channel_pts_map
-            .into_iter()
-            .map(|row| {
-                (
-                    (row.channel_id, i32::from(row.channel_type)),
-                    row.current_pts,
-                )
-            })
-            .collect();
         let budget = if self.network_hint == NetworkHint::Cellular {
             CELLULAR_DIFFERENCE_BUDGET
         } else {
             WIFI_DIFFERENCE_BUDGET
         };
-        let mut observations = Vec::with_capacity(channels.len());
-        for (channel_id, channel_type) in channels.iter().copied() {
-            let local_pts = self
-                .load_resume_channel_pts(channel_id, channel_type)
-                .await
-                .unwrap_or(0);
-            if let Some(&head) = remote_pts.get(&(channel_id, channel_type)) {
-                self.observe_server_pts(channel_id, channel_type, head).await?;
+        let mut observations = if let Some(mut page) = cached {
+            // Revalidate only through the first deferred row. Foreground reads
+            // or pushes may have closed gaps while this page was waiting.
+            let mut stale = 0;
+            for row in &mut page {
+                let (id, kind) = row.key;
+                row.local_pts = self.load_resume_channel_pts(id, kind).await.unwrap_or(0);
+                if let Some(head) = row.server_pts {
+                    let latest = self.read_pts(Self::server_pts_key(id, kind)).await?;
+                    row.server_pts = Some(head.max(latest.unwrap_or(0)));
+                    if row.server_pts > Some(row.local_pts) {
+                        stale += 1;
+                        if stale > budget {
+                            break;
+                        }
+                    }
+                }
             }
-            observations.push(AntiEntropyObservation {
-                key: (channel_id, channel_type),
-                local_pts,
-                server_pts: remote_pts.get(&(channel_id, channel_type)).copied(),
-            });
-        }
+            page
+        } else {
+            let remote = self.batch_get_channel_pts(channels.clone()).await?;
+            let remote_pts: HashMap<_, _> = remote
+                .channel_pts_map
+                .into_iter()
+                .map(|row| ((row.channel_id, i32::from(row.channel_type)), row.current_pts))
+                .collect();
+            let mut page = Vec::with_capacity(channels.len());
+            for &(id, kind) in &channels {
+                let local_pts = self.load_resume_channel_pts(id, kind).await.unwrap_or(0);
+                let server_pts = remote_pts.get(&(id, kind)).copied();
+                if let Some(head) = server_pts {
+                    self.observe_server_pts(id, kind, head).await?;
+                }
+                page.push(AntiEntropyObservation {
+                    key: (id, kind),
+                    local_pts,
+                    server_pts,
+                });
+            }
+            page
+        };
         let plan = plan_anti_entropy_page(&observations, budget);
         let mut messages_applied = 0usize;
         for (channel_id, channel_type) in plan.repair.iter().copied() {
@@ -10462,13 +10488,16 @@ impl State {
                 self.save_anti_entropy_cursor(channel_id, channel_type)
                     .await?;
             }
-        } else if channels.len() < PAGE_SIZE {
+        } else if !from_cache && channels.len() < PAGE_SIZE {
             // 已消费末页，当前周期完整结束。
             cycle_completed = true;
             self.save_anti_entropy_cursor(0, -1).await?;
         } else if let Some((channel_id, channel_type)) = channels.last().copied() {
             self.save_anti_entropy_cursor(channel_id, channel_type)
                 .await?;
+        }
+        if let Some(scan) = &mut self.convergence_run {
+            scan.pending = observations.split_off(plan.consumed);
         }
         tracing::debug!(
             scanned = plan.consumed,
@@ -10629,9 +10658,9 @@ impl State {
         // 不另造 CriticalReady 事件——uniffi 绑定是手工维护的，多一个变体就要同步
         // 三个平台的绑定文件，而 readiness 已经把这件事说清楚了。
         //
-        // 旧 `ResumeSyncCompleted` 保持原义：在 Phase 3 收敛完成时才发（见 repair_tick）。
+        // 旧 `ResumeSyncCompleted` 保持原义：在 Phase 3 收敛完成时才发（见 convergence_tick）。
         //
-        // 开启 Phase 3。这里只置标志，实际收敛由 actor loop 的 repair_tick 驱动，
+        // 开启 Phase 3。这里只置标志，实际收敛由 actor loop 的 convergence_tick 驱动，
         // 一轮修一小批（有界预算），不阻塞命令处理，也不霸占 actor。
         // println! 而非 eprintln!：Android 的 logcat 收不到 stderr，
         // 而这些打点的用途正是生产排查。
@@ -10652,6 +10681,7 @@ impl State {
         const CONVERGENCE_START_GRACE_MS: i64 = 5_000;
         self.convergence_run = Some(ConvergenceScan {
             run,
+            pending: Vec::new(),
             cursor: (0, -1),
         });
         self.sync_coordinator
@@ -14954,6 +14984,8 @@ impl PrivchatSdk {
             // repair tick 比 health tick 快:损坏的图片/顺序应当尽快自愈,但仍然是
             // **后台**节奏——读路径只入队,一次 tick 最多处理 REPAIR_BATCH_LIMIT 条。
             let mut repair_tick = interval(Duration::from_secs(2));
+            let mut convergence_tick = interval(Duration::from_millis(100));
+            convergence_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
             // Burst（默认）会把错过的 tick 补齐：后台收敛一轮跑几秒（429 会话账号每页
             // 要 200 次本地读 + 一次批量 RPC + 最多 8 个 difference），错过的 tick 于是
             // 连续就绪，actor 再也回不到命令处理 —— 宿主的 ensure_synced 永远收不到应答，
@@ -15091,6 +15123,14 @@ impl PrivchatSdk {
                                 }
                                 state.note_peer_hydration_result(peer_id, ok);
                             }
+                        }
+                        continue;
+                    }
+                    _ = convergence_tick.tick(), if state.convergence_run.is_some()
+                        && state.session_state == SessionState::Authenticated => {
+                        let _span = work_history.as_mut().map(|h| h.start(Work::Repair));
+                        if state.network_hint == NetworkHint::Cellular {
+                            convergence_tick.reset_after(Duration::from_millis(300));
                         }
                         // Phase 3 后台收敛：一次一小批 stale 频道（run_anti_entropy_once
                         // 内部用 batch_get_channel_pts 批量比对 + WiFi/蜂窝预算）。
@@ -22533,6 +22573,29 @@ mod tests {
         assert!(state.sync_coordinator.convergence_retry_ready(5100));
         assert!(state.reset_if_owner_changed("20002", 5101));
         assert!(state.convergence_run.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cached_convergence_page_rechecks_foreground_progress_without_rpc() {
+        let (mut state, _dir) = new_seeded_state("pending-recheck").await;
+        state.session_state = SessionState::Authenticated;
+        state.bootstrap_completed = true;
+        state.schedule_channel_convergence(super::ConvergenceRun::Bootstrap, 0);
+        state.convergence_run.as_mut().unwrap().pending = (2..=25)
+            .map(|id| AntiEntropyObservation {
+                key: (id, 2),
+                local_pts: 0,
+                server_pts: Some(3),
+            })
+            .collect();
+        for id in 2..=25 {
+            state.save_resume_channel_pts(id, 2, 3).await.unwrap();
+        }
+        let page = state.run_anti_entropy_once().await.unwrap();
+        assert_eq!((page.page_scanned, page.channels_repaired), (24, 0));
+        assert!(!page.cycle_completed);
+        assert_eq!(state.load_anti_entropy_cursor().await, (25, 2));
+        assert!(state.convergence_run.unwrap().pending.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
