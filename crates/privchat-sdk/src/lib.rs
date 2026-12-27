@@ -4086,6 +4086,17 @@ enum ConvergenceRun {
     Resume(ResumeRunStats),
 }
 
+impl ConvergenceRun {
+    fn fast_bootstrap(&self, network: NetworkHint) -> bool {
+        matches!(self, Self::Bootstrap)
+            && matches!(network, NetworkHint::Wifi | NetworkHint::Ethernet | NetworkHint::Unknown)
+    }
+
+    fn initial_delay_ms(&self, network: NetworkHint) -> i64 {
+        if self.fast_bootstrap(network) { 750 } else { 5_000 }
+    }
+}
+
 impl SessionState {
     fn can(self, action: Action) -> std::result::Result<SessionState, Error> {
         match (self, action) {
@@ -10242,12 +10253,17 @@ impl State {
         channel_id: u64,
         channel_type: i32,
     ) -> Result<usize> {
+        let local_pts = self.load_resume_channel_pts(channel_id, channel_type).await.unwrap_or(0);
+        self.resume_channel_difference_from(channel_id, channel_type, local_pts).await
+    }
+
+    async fn resume_channel_difference_from(
+        &mut self,
+        channel_id: u64,
+        channel_type: i32,
+        mut last_pts: u64,
+    ) -> Result<usize> {
         let scope = Some(format!("{channel_type}:{channel_id}"));
-        // A pushed message is not proof that earlier timeline events were applied.
-        let mut last_pts = self
-            .load_resume_channel_pts(channel_id, channel_type)
-            .await
-            .unwrap_or(0);
         let mut total_applied = 0usize;
         let mut pages = 0usize;
         loop {
@@ -10497,9 +10513,13 @@ impl State {
         };
         let plan = plan_anti_entropy_page(&observations, budget);
         let mut messages_applied = 0usize;
-        for (channel_id, channel_type) in plan.repair.iter().copied() {
+        for key in plan.repair.iter().copied() {
+            // This actor refreshed each selected cursor in this very slice,
+            // including on cached pages. Never use the remote head as a cursor.
+            let row = observations.iter().find(|row| row.key == key)
+                .expect("repair keys are selected from this page");
             messages_applied += self
-                .resume_channel_difference(channel_id, channel_type)
+                .resume_channel_difference_from(key.0, key.1, row.local_pts)
                 .await?;
         }
         let channels_repaired = plan.repair.len();
@@ -10699,14 +10719,14 @@ impl State {
     }
 
     fn schedule_channel_convergence(&mut self, run: ConvergenceRun, now_ms: i64) {
-        const CONVERGENCE_START_GRACE_MS: i64 = 5_000;
+        let grace_ms = run.initial_delay_ms(self.network_hint);
         self.convergence_run = Some(ConvergenceScan {
             run,
             pending: Vec::new(),
             cursor: (0, -1),
         });
         self.sync_coordinator
-            .schedule_convergence(now_ms, CONVERGENCE_START_GRACE_MS);
+            .schedule_convergence(now_ms, grace_ms);
     }
 
     async fn full_rebuild_required(&self) -> bool {
@@ -15171,6 +15191,9 @@ impl PrivchatSdk {
                     _ = convergence_tick.tick(), if state.convergence_run.is_some()
                         && state.session_state == SessionState::Authenticated => {
                         let _span = work_history.as_mut().map(|h| h.start(Work::Repair));
+                        let cached_bootstrap = state.convergence_run.as_ref().is_some_and(|scan| {
+                            !scan.pending.is_empty() && scan.run.fast_bootstrap(state.network_hint)
+                        });
                         if state.network_hint == NetworkHint::Cellular {
                             convergence_tick.reset_after(Duration::from_millis(300));
                         } else if state.convergence_run.as_ref().is_some_and(|scan| scan.pending.is_empty()) {
@@ -15236,6 +15259,12 @@ impl PrivchatSdk {
                                     }
                                 }
                                 Ok(page) => {
+                                    // Shorten only the wait between two cached repairs.
+                                    // Preserve page query spacing and yield to the actor
+                                    // select loop after every single-channel difference.
+                                    if cached_bootstrap && page.deferred > 0 && page.channels_repaired == 1 {
+                                        convergence_tick.reset_after(Duration::from_millis(4));
+                                    }
                                     // unknown 不为零也要出声：那是异常规模指标
                                     if page.stale_found > 0
                                         || page.deferred > 0
@@ -22579,6 +22608,19 @@ mod tests {
     };
     use crate::sync_coordinator::{Readiness, SyncRunKind};
 
+    #[test]
+    fn faster_bootstrap_keeps_resume_and_metered_backoff() {
+        use super::{ConvergenceRun, NetworkHint::*};
+        for network in [Wifi, Ethernet, Unknown, Offline, Cellular] {
+            let fast = matches!(network, Wifi | Ethernet | Unknown);
+            assert_eq!(ConvergenceRun::Bootstrap.fast_bootstrap(network), fast);
+            assert_eq!(ConvergenceRun::Bootstrap.initial_delay_ms(network), if fast { 750 } else { 5000 });
+            let resume = ConvergenceRun::Resume(Default::default());
+            assert!(!resume.fast_bootstrap(network));
+            assert_eq!(resume.initial_delay_ms(network), 5000);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn bootstrap_pts_repair_is_deferred_and_scoped_to_the_owner() {
         let (mut state, _dir) = new_seeded_state("bootstrap-pts").await;
@@ -22589,8 +22631,8 @@ mod tests {
         state.schedule_channel_convergence(super::ConvergenceRun::Bootstrap, 100);
         state.sync_coordinator.complete(SyncRunKind::Bootstrap, 101);
         assert_eq!(state.sync_coordinator.snapshot().readiness, Readiness::Ready);
-        assert!(!state.sync_coordinator.convergence_retry_ready(5099));
-        assert!(state.sync_coordinator.convergence_retry_ready(5100));
+        assert!(!state.sync_coordinator.convergence_retry_ready(849));
+        assert!(state.sync_coordinator.convergence_retry_ready(850));
         assert!(state.reset_if_owner_changed("20002", 5101));
         assert!(state.convergence_run.is_none());
     }
