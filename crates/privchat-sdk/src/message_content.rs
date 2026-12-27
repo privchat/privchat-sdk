@@ -1,6 +1,7 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::LazyLock;
 
 use crate::StoredMessage;
 
@@ -80,7 +81,10 @@ pub fn project_stored_message(message: &StoredMessage) -> MessageContentProjecti
         },
         ..Default::default()
     };
-    body.entities = scan_entities(&body.text, &body.mentioned_user_ids);
+    // Text messages are scanned below after resolving their final display text.
+    if message.message_type != 0 {
+        body.entities = scan_entities(&body.text, &body.mentioned_user_ids);
+    }
 
     if message.message_type == 6 {
         body.sticker_id = string_at(&sources, &["sticker_id"]);
@@ -300,22 +304,29 @@ fn refs_at(s: &[Option<&Value>]) -> Vec<MessageContentRef> {
 }
 
 fn scan_entities(text: &str, mentions: &[u64]) -> Vec<MessageTextEntity> {
-    let patterns = [
-        ("url", r#"https?://[^\s<>{}\[\]\"']+"#),
-        ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
-        ("phone", r"(?:\+?86[- ]?)?1[3-9][0-9]{9}"),
-        // 🔴 「连续数字」是给验证码/订单号用的——点一下能复制那种。
-        //
-        // 原来是 `[0-9]+`：**任何一个数字**都成实体。于是 `ios2and-145737` 里的 `2`、
-        // 「我9点到」里的 `9` 全都变成蓝色带下划线、点了还弹菜单的片段。带数字的
-        // 普通消息占绝大多数，这个识别是负收益。
-        //
-        // 至少 4 位（验证码通常 4–8 位），且不能嵌在字母/数字中间。
-        ("number", r"[0-9]{4,}"),
-    ];
+    // Compile the Unicode tables once, not for every row crossing the FFI.
+    static PATTERNS: LazyLock<[(&str, Regex); 4]> = LazyLock::new(|| {
+        [
+            ("url", r#"https?://[^\s<>{}\[\]\"']+"#),
+            ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+            ("phone", r"(?:\+?86[- ]?)?1[3-9][0-9]{9}"),
+            // 🔴 「连续数字」是给验证码/订单号用的——点一下能复制那种。
+            //
+            // 原来是 `[0-9]+`：**任何一个数字**都成实体。于是 `ios2and-145737` 里的 `2`、
+            // 「我9点到」里的 `9` 全都变成蓝色带下划线、点了还弹菜单的片段。带数字的
+            // 普通消息占绝大多数，这个识别是负收益。
+            //
+            // 至少 4 位（验证码通常 4–8 位），且不能嵌在字母/数字中间。
+            ("number", r"[0-9]{4,}"),
+        ]
+        .map(|(kind, pattern)| (kind, Regex::new(pattern).expect("static regex")))
+    });
+    static MENTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"@[\p{L}\p{N}_-]+").expect("static regex"));
     let mut out = Vec::new();
-    for (kind, pattern) in patterns {
-        for m in Regex::new(pattern).expect("static regex").find_iter(text) {
+    for (kind, pattern) in PATTERNS.iter() {
+        let kind = *kind;
+        for m in pattern.find_iter(text) {
             if kind == "phone" && has_adjacent_digit(text, m.start(), m.end()) {
                 continue;
             }
@@ -327,11 +338,10 @@ fn scan_entities(text: &str, mentions: &[u64]) -> Vec<MessageTextEntity> {
             out.push(entity(kind, text, m.start(), m.end(), None));
         }
     }
-    let mention_re = Regex::new(r"@[\p{L}\p{N}_-]+").expect("static regex");
     // 与 url/email 重叠的 `@xxx` 不是提及（`hi@example.com` 里的 `@example`）。
     // 它们在下面的去重里本来就会被丢掉，但**计数必须先把它们排除**，否则一条带邮箱的
     // 消息就会让下面的数量判定失衡。
-    let spans: Vec<_> = mention_re
+    let spans: Vec<_> = MENTION
         .find_iter(text)
         .filter(|m| {
             !out.iter().any(|e: &MessageTextEntity| {
@@ -445,6 +455,24 @@ fn entity(
 mod tests {
     use super::*;
     use super::caption_projection_tests::received;
+
+    #[test]
+    fn concurrent_windows_share_patterns_but_not_mention_ids() {
+        std::thread::scope(|scope| {
+            for uid in [17, 29] {
+                scope.spawn(move || {
+                    for _ in 0..51 {
+                        let entities = scan_entities("😀 @客服 hi@example.com", &[uid]);
+                        assert_eq!(entities.len(), 2);
+                        assert_eq!(entities[0].start, 3);
+                        assert_eq!(entities[0].user_id, Some(uid));
+                        assert_eq!(entities[1].kind, "email");
+                        assert!(scan_entities("timelineitem40", &[]).is_empty());
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn sticker_projection_preserves_image_from_each_supported_storage_shape() {
