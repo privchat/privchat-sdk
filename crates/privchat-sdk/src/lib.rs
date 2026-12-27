@@ -4078,6 +4078,13 @@ struct ResumeRunStats {
     channel_failures: usize,
 }
 
+// A new authenticated run must visit the prefix even when the periodic
+// repair cursor was persisted halfway through an earlier session.
+struct ConvergenceScan {
+    run: ConvergenceRun,
+    cursor: (u64, i32),
+}
+
 enum ConvergenceRun {
     Bootstrap,
     Resume(ResumeRunStats),
@@ -4323,7 +4330,7 @@ struct State {
     last_anti_entropy_at: Instant,
     /// Phase 3 后台收敛：`Some(run)` = 有一轮在进行中。
     /// 切账号 / 登出 / shutdown 置 `None` —— 这就是「可取消」。
-    convergence_run: Option<ConvergenceRun>,
+    convergence_run: Option<ConvergenceScan>,
     /// 本轮 resume 的归因 id。
     ///
     /// 没有它就只能拿全量日志的汇总去猜单次启动的构成 —— 不同用户、不同轮次
@@ -4633,6 +4640,9 @@ impl State {
     }
 
     async fn load_anti_entropy_cursor(&self) -> (u64, i32) {
+        if let Some(scan) = &self.convergence_run {
+            return scan.cursor;
+        }
         let Some(raw) = self
             .storage
             .kv_get(Self::anti_entropy_cursor_key())
@@ -4654,7 +4664,11 @@ impl State {
         )
     }
 
-    async fn save_anti_entropy_cursor(&self, channel_id: u64, channel_type: i32) -> Result<()> {
+    async fn save_anti_entropy_cursor(&mut self, channel_id: u64, channel_type: i32) -> Result<()> {
+        if let Some(scan) = &mut self.convergence_run {
+            scan.cursor = (channel_id, channel_type);
+            return Ok(());
+        }
         self.storage
             .kv_put(
                 Self::anti_entropy_cursor_key(),
@@ -10381,7 +10395,7 @@ impl State {
             .storage
             .list_channel_identifiers_after(after_channel_id, after_channel_type, PAGE_SIZE)
             .await?;
-        if channels.is_empty() && after_channel_id != 0 {
+        if channels.is_empty() && after_channel_id != 0 && self.convergence_run.is_none() {
             // 游标走到末尾又绕回开头 = 完整扫过一圈
             cycle_completed = true;
             self.save_anti_entropy_cursor(0, -1).await?;
@@ -10636,7 +10650,10 @@ impl State {
 
     fn schedule_channel_convergence(&mut self, run: ConvergenceRun, now_ms: i64) {
         const CONVERGENCE_START_GRACE_MS: i64 = 5_000;
-        self.convergence_run = Some(run);
+        self.convergence_run = Some(ConvergenceScan {
+            run,
+            cursor: (0, -1),
+        });
         self.sync_coordinator
             .schedule_convergence(now_ms, CONVERGENCE_START_GRACE_MS);
     }
@@ -15111,7 +15128,7 @@ impl PrivchatSdk {
                                 // 用「本页修了 0 条」判定会在扫到第一页干净数据时就
                                 // 过早宣布完成，后面的频道再也不会被检查。
                                 Ok(page) if page.is_converged() => {
-                                    if let Some(run) = state.convergence_run.take() {
+                                    if let Some(ConvergenceScan { run, .. }) = state.convergence_run.take() {
                                         let origin = match &run {
                                             ConvergenceRun::Bootstrap => "[SDK.bootstrap]".to_string(),
                                             ConvergenceRun::Resume(_) => format!("[SDK.resume] run={}", state.resume_run_id),
@@ -15263,6 +15280,7 @@ impl PrivchatSdk {
 
                         if state.session_state == SessionState::Authenticated
                             && state.bootstrap_completed
+                            && state.convergence_run.is_none()
                             && (deferred_scan || state.last_anti_entropy_at.elapsed()
                                 >= Duration::from_secs(60) + state.anti_entropy_jitter)
                         {
@@ -22515,6 +22533,73 @@ mod tests {
         assert!(state.sync_coordinator.convergence_retry_ready(5100));
         assert!(state.reset_if_owner_changed("20002", 5101));
         assert!(state.convergence_run.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase_three_scans_a_thousand_channels_from_the_head_on_each_run() {
+        let (mut state, _dir) = new_seeded_state("phase-three-pages").await;
+        state.save_anti_entropy_cursor(875, 2).await.unwrap();
+        for channel_id in 1..=1000 {
+            state
+                .storage
+                .upsert_channel(super::UpsertChannelInput {
+                    channel_id,
+                    channel_type: if channel_id % 2 == 0 { 2 } else { 1 },
+                    channel_name: format!("scale-{channel_id}"),
+                    channel_remark: String::new(),
+                    avatar: String::new(),
+                    unread_count: 0,
+                    top: 0,
+                    mute: 0,
+                    last_msg_timestamp: 1,
+                    last_local_message_id: 0,
+                    last_msg_content: String::new(),
+                    version: 1,
+                    peer_user_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        for run in [
+            super::ConvergenceRun::Bootstrap,
+            super::ConvergenceRun::Resume(Default::default()),
+        ] {
+            state.schedule_channel_convergence(run, 0);
+            let mut repaired = Vec::new();
+            let mut visited = 0;
+            for _ in 0..50 {
+                let cursor = state.load_anti_entropy_cursor().await;
+                let keys = state
+                    .storage
+                    .list_channel_identifiers_after(cursor.0, cursor.1, 25)
+                    .await
+                    .unwrap();
+                if keys.is_empty() {
+                    break;
+                }
+                let observations: Vec<_> = keys
+                    .into_iter()
+                    .map(|key| AntiEntropyObservation {
+                        key,
+                        local_pts: 1,
+                        server_pts: match key.0 {
+                            1 | 2 | 25 | 26 | 1000 => Some(2),
+                            27 => None,
+                            _ => Some(1),
+                        },
+                    })
+                    .collect();
+                let plan = plan_anti_entropy_page(&observations, 1);
+                visited += plan.consumed;
+                repaired.extend(plan.repair);
+                let (id, kind) = plan.last_consumed.unwrap();
+                state.save_anti_entropy_cursor(id, kind).await.unwrap();
+            }
+            assert_eq!(visited, 1000);
+            assert_eq!(repaired, [(1, 1), (2, 2), (25, 1), (26, 2), (1000, 2)]);
+            state.convergence_run = None;
+            assert_eq!(state.load_anti_entropy_cursor().await, (875, 2));
+        }
     }
 
     #[test]
