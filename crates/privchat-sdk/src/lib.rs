@@ -10355,16 +10355,13 @@ impl State {
         if max_pts == 0 {
             return Ok(());
         }
-        let materialized = self
-            .storage
-            .count_materialized_unread(channel_id, channel_type)
-            .await?;
-        // A lost push can leave an existing channel at zero after a successful
-        // difference. Recovered rows are a lower bound, not an increment to
-        // the cold-start baseline. Only a covering cursor proves zero.
+        // The materialized query only matches PTS > keep_pts. If even the
+        // maximum is covered, avoid a second cursor lookup and message scan.
         let exact_unread = if keep_pts >= max_pts {
-            materialized
+            0
         } else {
+            let materialized = self.storage.count_materialized_unread(channel_id, channel_type).await?;
+            // A partial timeline is only a lower bound for unread.
             channel.unread_count.max(materialized)
         };
         if channel.unread_count == exact_unread {
@@ -10387,6 +10384,22 @@ impl State {
                 peer_user_id: channel.peer_user_id,
             })
             .await?;
+        // Sync-entity events describe the messages before unread reconciliation.
+        // Invalidate the row immediately after its final count is durable, ahead
+        // of the per-message backlog of a deep difference.
+        let event = SdkEvent::TimelineUpdated {
+            channel_id,
+            channel_type,
+            message_id: 0,
+            reason: "unread_reconciled".into(),
+        };
+        if let (Some(tx), Some(history), Some(seq)) =
+            (&self.event_tx, &self.event_history, &self.event_seq)
+        {
+            emit_sequenced_event(tx, history, seq, self.event_history_limit, event);
+        } else {
+            self.pending_events.push(event);
+        }
         Ok(())
     }
 
@@ -26284,6 +26297,12 @@ mod tests {
             let unread = state.storage.get_channel_unread_count(channel_id, channel_type).await.unwrap();
             assert_eq!(unread, 2);
         }
+
+        let updates = state.take_pending_events().into_iter().filter(|event| matches!(
+            event, SdkEvent::TimelineUpdated { channel_id: id, reason, .. }
+                if *id == channel_id && reason == "unread_reconciled"
+        )).count();
+        assert_eq!(updates, 1, "only a changed count invalidates the list row");
 
         state.storage.shutdown();
         let _ = std::fs::remove_dir_all(dir);
