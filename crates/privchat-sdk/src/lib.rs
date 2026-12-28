@@ -12417,35 +12417,6 @@ impl State {
         }
     }
 
-    /// 补全 channel 的 last_message_* 元数据字段。
-    ///
-    /// **重要**：本函数**不再改写 `last_msg_content`**（参见架构归正）。
-    /// content 字段保持为消息的原始体（TEXT = 纯文本 / 其它 = 结构化 JSON），
-    /// 预览文案由 UI 层基于 `last_message_type` + `last_message_is_revoked` + i18n 渲染。
-    ///
-    /// 行为：通过 `last_local_message_id` 查本地消息表，取出 `message_type` 与
-    /// 撤回标记后写到 channel 的相应字段。查不到时保持 None / false。
-    async fn materialize_channel_preview(&self, mut channel: StoredChannel) -> StoredChannel {
-        if channel.last_local_message_id > 0 {
-            if let Ok(Some(message)) = self
-                .storage
-                .get_message_by_id(channel.last_local_message_id)
-                .await
-            {
-                if message.channel_id == channel.channel_id
-                    && message.channel_type == channel.channel_type
-                {
-                    channel.last_message_type = Some(message.message_type);
-                    // StoredMessage 暂无显式 revoked 字段；客户端通过 message_type==System
-                    // + content/extra 中的 topic / metadata 推断（spec/SYSTEM_MESSAGE_SPEC §3）。
-                    // 这里保守置 false，未来如需精确从 StoredMessageExtra.revoke 派生再补。
-                    channel.last_message_is_revoked = false;
-                }
-            }
-        }
-        channel
-    }
-
     fn guess_mime_type(filename: &str) -> &'static str {
         let ext = filename
             .rsplit('.')
@@ -17044,11 +17015,7 @@ impl PrivchatSdk {
                     }
                     Command::GetChannelById { channel_id, resp } => {
                         let result = match state.current_uid_required() {
-                            Ok(_) => match state.storage.get_channel_by_id(channel_id).await {
-                                Ok(Some(channel)) => Ok(Some(state.materialize_channel_preview(channel).await)),
-                                Ok(None) => Ok(None),
-                                Err(e) => Err(e),
-                            },
+                            Ok(_) => state.storage.get_channel_by_id(channel_id).await,
                             Err(e) => Err(e),
                         };
                         let _ = resp.send(result);
@@ -17058,26 +17025,16 @@ impl PrivchatSdk {
                         offset,
                         resp,
                     } => {
+                        // The SQL projection already includes type and revoke from the same tail row.
                         let result = match state.current_uid_required() {
-                            Ok(_) => match state.storage.list_channels(limit, offset).await {
-                                Ok(channels) => {
-                                    let mut formatted = Vec::with_capacity(channels.len());
-                                    for channel in channels {
-                                        formatted.push(state.materialize_channel_preview(channel).await);
-                                    }
-                                    Ok(formatted)
-                                }
-                                Err(e) => Err(e),
-                            },
+                            Ok(_) => state.storage.list_channels(limit, offset).await,
                             Err(e) => Err(e),
                         };
-                        // 读到会话列表就顺手看一眼有没有标题算不出来的 DM（本地缺对端 user）。
-                        // 补齐在后台 tick 里做，**不阻塞这次返回**：宁可先把会话给出去、
-                        // 名字随后到位，也不要为了一个名字把整个列表卡住。
-                        if result.is_ok() {
+                        let hydrate = result.is_ok();
+                        let _ = resp.send(result);
+                        if hydrate {
                             state.enqueue_unresolved_dm_peers().await;
                         }
-                        let _ = resp.send(result);
                     }
                     Command::UpsertChannelExtra { input, resp } => {
                         let result = match state.current_uid_required() {
@@ -26646,6 +26603,18 @@ mod tests {
             messages[0].content,
             "{\"content\":\"materialized-message\"}"
         );
+
+        let store = LocalStore::open_at(dir.clone()).expect("open for revoke");
+        store
+            .set_message_revoke_by_server_message_id("10001", 89001, true, Some(20001))
+            .expect("revoke tail");
+        drop(store);
+        let single = sdk.get_channel_by_id(97002).await.unwrap().unwrap();
+        let page = sdk.list_channels(20, 0).await.unwrap();
+        let listed = page.iter().find(|row| row.channel_id == 97002).unwrap();
+        assert!(single.last_message_is_revoked && listed.last_message_is_revoked);
+        assert_eq!(single.last_message_type, Some(0));
+        assert_eq!(listed.last_message_type, single.last_message_type);
 
         sdk.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

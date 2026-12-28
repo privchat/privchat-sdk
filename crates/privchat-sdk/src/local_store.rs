@@ -2842,7 +2842,7 @@ impl LocalStore {
                     -- SQL 压根没查——于是撤回消息的会话在列表里没有任何预览：内容被
                     -- 服务端清空了（spec 的占位契约），而客户端又不知道该显示「已撤回」。
                     COALESCE((SELECT me.revoke FROM message_extra me WHERE me.message_id = lm.id), 0)
-                        AS resolved_last_msg_revoked
+                        AS resolved_last_msg_revoked, lm.type AS resolved_last_msg_type
              FROM channel c
              -- P1-17：last message 三个字段一次取齐（原来 3 个独立相关子查询各扫
              -- 一遍索引，且并发写入下可能取到不同消息）。timeline 优先语义不变。
@@ -2886,7 +2886,7 @@ impl LocalStore {
                     peer_user_type: row.get::<_, Option<i32>>(15)?,
                     peer_username: row.get::<_, Option<String>>(16)?,
                     peer_avatar_url: row.get::<_, Option<String>>(17)?,
-                last_message_type: None,
+                last_message_type: row.get::<_, Option<i32>>(19)?,
                 last_message_is_revoked: row.get::<_, i32>(18).unwrap_or(0) != 0,
                 })
             },
@@ -3031,7 +3031,7 @@ impl LocalStore {
                     -- SQL 压根没查——于是撤回消息的会话在列表里没有任何预览：内容被
                     -- 服务端清空了（spec 的占位契约），而客户端又不知道该显示「已撤回」。
                     COALESCE((SELECT me.revoke FROM message_extra me WHERE me.message_id = lm.id), 0)
-                        AS resolved_last_msg_revoked
+                        AS resolved_last_msg_revoked, lm.type AS resolved_last_msg_type
                  FROM channel c
                  -- P1-17：last message 三个字段一次取齐（原来每行 3 个相关子查询各扫
                  -- 一遍索引，低端机上列表刷新的主要成本；且并发写入下三个子查询可能
@@ -3102,7 +3102,7 @@ impl LocalStore {
                     peer_user_type: row.get::<_, Option<i32>>(15)?,
                     peer_username: row.get::<_, Option<String>>(16)?,
                     peer_avatar_url: row.get::<_, Option<String>>(17)?,
-                    last_message_type: None,
+                    last_message_type: row.get::<_, Option<i32>>(19)?,
                     last_message_is_revoked: row.get::<_, i32>(18).unwrap_or(0) != 0,
                 })
             })
@@ -7818,6 +7818,10 @@ mod tests {
             .iter()
             .find(|c| c.channel_id == 900)
             .expect("channel listed");
+        assert_eq!(row.last_message_type, Some(0));
+        let single = store.get_channel_by_id(uid, 900).unwrap().unwrap();
+        assert_eq!(single.last_message_type, row.last_message_type);
+        assert!(single.last_message_is_revoked);
         assert!(
             row.last_message_is_revoked,
             "最后一条已撤回，会话列表必须知道（否则预览空白）",
