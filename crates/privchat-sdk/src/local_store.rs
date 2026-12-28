@@ -2789,6 +2789,29 @@ impl LocalStore {
         Ok(())
     }
 
+    // Avoid loading full identity/preview joins for channels that have never
+    // existed on this device. Match get_channel_by_id's visibility predicate.
+    pub(crate) fn visible_channel_ids(&self, uid: &str, ids: &[u64]) -> Result<HashSet<u64>> {
+        let conn = self.conn_for_user(uid)?;
+        let mut found = HashSet::new();
+        for chunk in ids.chunks(200) {
+            let args = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT channel_id FROM channel WHERE COALESCE(is_deleted, 0) = 0 AND channel_id IN ({args})"
+            );
+            let mut query = conn.prepare_cached(&sql)
+                .map_err(|e| Error::Storage(format!("prepare visible channels: {e}")))?;
+            let rows = query.query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|id| *id as i64)),
+                |row| Ok(row.get::<_, i64>(0)? as u64),
+            ).map_err(|e| Error::Storage(format!("query visible channels: {e}")))?;
+            for row in rows {
+                found.insert(row.map_err(|e| Error::Storage(format!("read visible channel: {e}")))?);
+            }
+        }
+        Ok(found)
+    }
+
     pub fn get_channel_by_id(&self, uid: &str, channel_id: u64) -> Result<Option<StoredChannel>> {
         let conn = self.conn_for_user(uid)?;
         let uid_i64 = uid.parse::<i64>().unwrap_or_default();
@@ -6396,6 +6419,10 @@ mod tests {
         };
         store.upsert_group_batch(uid, &[group(1, 4), group(1, 2)]).unwrap();
         store.upsert_channel_batch(uid, &[channel(1, 4), channel(1, 2)]).unwrap();
+        let mut ids = vec![2; 200];
+        ids.extend([1, 1]);
+        assert_eq!(store.visible_channel_ids(uid, &ids).unwrap(), [1].into_iter().collect());
+        assert!(store.visible_channel_ids(uid, &[]).unwrap().is_empty());
         store.conn_for_user(uid).unwrap().execute_batch(
             r#"CREATE TEMP TRIGGER fail_group BEFORE INSERT ON "group"
                WHEN NEW.group_id=3 BEGIN SELECT RAISE(ABORT,'injected'); END;

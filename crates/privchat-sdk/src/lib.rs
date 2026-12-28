@@ -4099,6 +4099,8 @@ struct ResumeRunStats {
 // A new authenticated run must visit the prefix even when the periodic
 // repair cursor was persisted halfway through an earlier session.
 struct ConvergenceScan {
+    // Once a speculative read fails, finish this cached page serially.
+    serial_page: bool,
     run: ConvergenceRun,
     // Only the unconsumed suffix of one batch. Never advance it before
     // difference application succeeds: foreground work can cancel a slice.
@@ -7155,9 +7157,9 @@ impl State {
                 }
             }
             "channel" => {
-                let mut seen = std::collections::HashSet::new();
+                let mut parsed = Vec::with_capacity(items.len());
                 let mut rows = Vec::with_capacity(items.len());
-                for item in items {
+                for (index, item) in items.iter().enumerate() {
                     let payload = item
                         .payload
                         .clone()
@@ -7186,13 +7188,29 @@ impl State {
                         );
                         continue;
                     };
+                    parsed.push((index, payload, channel_sync, channel_id, channel_type));
+                }
+                let mut visible = if parsed.len() > 1 {
+                    let ids = parsed.iter().map(|row| row.3).collect();
+                    Some(self.storage.visible_channel_ids(ids).await?)
+                } else {
+                    None
+                };
+                let mut seen = HashSet::new();
+                for (index, payload, channel_sync, channel_id, channel_type) in parsed {
+                    let item = &items[index];
                     // Repeated IDs must merge against the preceding update in this page.
                     if !seen.insert(channel_id) {
                         self.storage.upsert_channel_batch(std::mem::take(&mut rows)).await?;
                         seen.clear();
                         seen.insert(channel_id);
                     }
-                    let existing = self.storage.get_channel_by_id(channel_id).await?;
+                    // A repeated key can have become visible in a preceding flush.
+                    let existing = if visible.as_mut().is_some_and(|ids| ids.insert(channel_id)) {
+                        None
+                    } else {
+                        self.storage.get_channel_by_id(channel_id).await?
+                    };
                     let (last_msg_timestamp, last_msg_content, last_local_message_id) =
                         Self::resolve_channel_last_message_fields(
                             existing.as_ref(),
@@ -7202,7 +7220,7 @@ impl State {
                     // Unread is kept as a local projection from message timeline + read cursor
                     // once the channel already exists locally. Server channel sync only provides
                     // the cold-start baseline for channels not yet materialized on device.
-                    let materialized_unread = if existing.is_some() {
+                    let materialized_unread = if existing.is_some() && channel_sync.unread_count == Some(0) {
                         self.storage
                             .count_materialized_unread(channel_id, channel_type)
                             .await
@@ -10309,6 +10327,49 @@ impl State {
         Ok(applied)
     }
 
+    // Never defer a mutation until after a subsequent create. Flush the
+    // preceding inserts (including pending replay) before resolving its target.
+    async fn apply_difference_window(
+        &mut self,
+        commits: &[ServerCommit],
+        scope: &Option<String>,
+    ) -> Result<usize> {
+        let mut total = 0;
+        let mut next = commits.iter().map(Self::sync_item_from_difference_commit)
+            .collect::<Vec<_>>().into_iter().enumerate().peekable();
+        while let Some((index, (entity, item))) = next.next() {
+            let first = &commits[index];
+            let insert = entity == "message" && !item.deleted;
+            if !insert && self.defer_canonical_mutation_if_target_missing(first).await? {
+                continue;
+            }
+            let mut items = vec![item];
+            let mut ids = vec![first.server_msg_id];
+            if insert {
+                while items.len() < timeline_batch::LIMIT && next.peek().is_some_and(|(i, (ty, row))| {
+                    ty == "message" && !row.deleted && !ids.contains(&commits[*i].server_msg_id)
+                }) {
+                    let (i, (_, row)) = next.next().expect("peeked insert");
+                    ids.push(commits[i].server_msg_id);
+                    items.push(row);
+                }
+            }
+            let applied = self.enqueue_and_apply_sync_items(
+                entity.clone(), scope.clone(), items, false,
+            ).await?;
+            total += applied;
+            self.queue_last_sync_events(entity, scope.clone(), applied);
+            if insert {
+                for id in ids {
+                    total += self.replay_pending_timeline_mutations(
+                        first.channel_id, i32::from(first.channel_type), id, false,
+                    ).await?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
     async fn resume_channel_difference(
         &mut self,
         channel_id: u64,
@@ -10361,42 +10422,13 @@ impl State {
             if response.commits.is_empty() {
                 break;
             }
-            for (index, commit) in response.commits.iter().enumerate() {
-                // A foreground read can cancel a deep page. Persist only the
-                // already-applied prefix, never the commit we are about to apply.
-                if index != 0 && index % 32 == 0 {
-                    let through = response.commits[index - 1].pts;
-                    self.save_resume_channel_pts(channel_id, channel_type, through)
-                        .await?;
+            for (index, window) in response.commits.chunks(32).enumerate() {
+                // Checkpoint only a fully applied prefix before the next window.
+                if index > 0 {
+                    let through = response.commits[index * 32 - 1].pts;
+                    self.save_resume_channel_pts(channel_id, channel_type, through).await?;
                 }
-                if self
-                    .defer_canonical_mutation_if_target_missing(commit)
-                    .await?
-                {
-                    continue;
-                }
-                let (entity_type, item) = Self::sync_item_from_difference_commit(commit);
-                let materializes_message = entity_type == "message" && !item.deleted;
-                let applied = self
-                    .enqueue_and_apply_sync_items(
-                        entity_type.clone(),
-                        scope.clone(),
-                        vec![item],
-                        false,
-                    )
-                    .await?;
-                total_applied += applied;
-                self.queue_last_sync_events(entity_type, scope.clone(), applied);
-                if materializes_message {
-                    total_applied += self
-                        .replay_pending_timeline_mutations(
-                            commit.channel_id,
-                            i32::from(commit.channel_type),
-                            commit.server_msg_id,
-                            false,
-                        )
-                        .await?;
-                }
+                total_applied += self.apply_difference_window(window, &scope).await?;
             }
             last_pts = response.commits.last().expect("validated non-empty page").pts;
             self.save_resume_channel_pts(channel_id, channel_type, last_pts)
@@ -10492,7 +10524,7 @@ impl State {
         // behind a large scan. Throughput comes from repeated ticks, not a burst.
         let fast = self.convergence_run.as_ref()
             .is_some_and(|scan| scan.run.fast_bootstrap(self.network_hint));
-        let page_size = if fast { 64 } else { 25 };
+        let page_size = if fast { 128 } else { 25 };
 
         if self.session_state != SessionState::Authenticated || !self.bootstrap_completed {
             return Ok(AntiEntropyPage::idle());
@@ -10534,7 +10566,9 @@ impl State {
             });
         }
 
-        let budget = if from_cache && fast && self.transport.is_some() { 2 } else { 1 };
+        let can_pair = from_cache && fast && self.transport.is_some()
+            && self.convergence_run.as_ref().is_some_and(|scan| !scan.serial_page);
+        let budget = if can_pair { 2 } else { 1 };
         let page = if let Some(page) = cached {
             page
         } else {
@@ -10579,6 +10613,11 @@ impl State {
                 messages_applied += done?;
                 // Any speculative error goes through the normal transport/recovery path.
                 let page = speculative.ok().filter(|page| validate_difference_page(&request, page).is_ok());
+                if page.is_none() {
+                    if let Some(scan) = &mut self.convergence_run {
+                        scan.serial_page = true;
+                    }
+                }
                 messages_applied += self.resume_channel_difference_from(
                     second.key.0, second.key.1, second.local_pts, page,
                 ).await?;
@@ -10605,6 +10644,9 @@ impl State {
         }
         if let Some(scan) = &mut self.convergence_run {
             scan.pending = observations.split_off(plan.consumed);
+            if scan.pending.is_empty() {
+                scan.serial_page = false;
+            }
         }
         tracing::debug!(
             scanned = plan.consumed,
@@ -10787,6 +10829,7 @@ impl State {
     fn schedule_channel_convergence(&mut self, run: ConvergenceRun, now_ms: i64) {
         let grace_ms = run.initial_delay_ms(self.network_hint);
         self.convergence_run = Some(ConvergenceScan {
+            serial_page: false,
             run,
             pending: Vec::new(),
             cursor: (0, -1),
@@ -25620,6 +25663,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn cold_channel_page_reloads_a_repeated_id_after_flush() {
+        let (mut state, dir) = new_seeded_state("channel-page").await;
+        let item = |id: u64, version, top| SyncEntityItem {
+            entity_id: id.to_string(), version, deleted: false,
+            payload: Some(serde_json::json!({
+                "channel_id": id, "channel_type": 2, "channel_name": "page", "top": top,
+            })),
+        };
+        let page = [item(90101, 1, Some(1)), item(90102, 1, None), item(90101, 2, None)];
+        state.apply_sync_entities("channel", None, &page, false).await.unwrap();
+        let saved = state.storage.get_channel_by_id(90101).await.unwrap().unwrap();
+        assert_eq!((saved.version, saved.top), (2, 1));
+        assert!(state.storage.get_channel_by_id(90102).await.unwrap().is_some());
+        state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn channel_sync_rejects_stale_version_and_keeps_local_projection() {
         let (mut state, dir) = new_seeded_state("channel-stale-sync").await;
 
@@ -25835,6 +25896,31 @@ mod tests {
         assert_eq!(state.resolve_local_message_id(Some(u64::MAX)).unwrap(), u64::MAX);
         state.storage.shutdown();
         drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn difference_batches_inserts_and_keeps_mutation_barriers() {
+        let (mut state, dir) = new_seeded_state("difference-window").await;
+        let mut commits: Vec<_> = (1..=20).map(|pts| super::ServerCommit {
+            pts, event_id: None, channel_id: 97002, channel_type: 2,
+            server_msg_id: 50000 + pts, local_message_id: None, sender_id: 10002, sender_info: None,
+            message_type: "text".into(), content: serde_json::json!({"content": "hello"}),
+            server_timestamp: 1_710_000_000_000, event_schema_version: None, canonical_event: None,
+        }).collect();
+        commits[17].message_type = "message.revoke".into();
+        commits[17].server_msg_id = 50001;
+        commits[17].content = serde_json::json!({"message_id": 50001, "revoke": true, "revoked_by": 10002});
+        let scope = Some("2:97002".to_string());
+        state.apply_difference_window(&commits, &scope).await.unwrap();
+        let batches: Vec<_> = state.pending_events.iter().filter_map(|event| match event {
+            SdkEvent::SyncEntitiesApplied { queued, .. } => Some(*queued),
+            _ => None,
+        }).collect();
+        assert_eq!(batches, [16, 1, 1, 2]);
+        assert_eq!(state.apply_difference_window(&commits, &scope).await.unwrap(), 0);
+        assert_eq!(state.storage.list_messages(97002, 2, 40, 0).await.unwrap().len(), 19);
+        state.storage.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
 
