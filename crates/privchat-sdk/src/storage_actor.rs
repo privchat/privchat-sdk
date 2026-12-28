@@ -137,6 +137,10 @@ enum StorageCmd {
         input: Vec<UpsertChannelInput>,
         resp: oneshot::Sender<Result<()>>,
     },
+    VisibleChannelIds {
+        ids: Vec<u64>,
+        resp: oneshot::Sender<Result<std::collections::HashSet<u64>>>,
+    },
     GetChannelById {
         channel_id: u64,
         resp: oneshot::Sender<Result<Option<StoredChannel>>>,
@@ -918,6 +922,13 @@ impl StorageHandle {
             })
             .map_err(|_| Error::ActorClosed)?;
         resp_rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
+    pub(crate) async fn visible_channel_ids(&self, ids: Vec<u64>) -> Result<std::collections::HashSet<u64>> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::VisibleChannelIds { ids, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
     }
 
     pub async fn get_channel_by_id(&self, channel_id: u64) -> Result<Option<StoredChannel>> {
@@ -2394,6 +2405,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::UpsertChannelBatch { input, resp } => {
             with_uid!(resp, |uid| store.upsert_channel_batch(&uid, &input));
+        }
+        StorageCmd::VisibleChannelIds { ids, resp } => {
+            with_uid!(resp, |uid| store.visible_channel_ids(&uid, &ids));
         }
         StorageCmd::GetChannelById { channel_id, resp } => {
             with_uid!(resp, |uid| store.get_channel_by_id(&uid, channel_id));
