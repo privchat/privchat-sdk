@@ -8243,15 +8243,19 @@ impl State {
     }
 
     async fn cleanup_tmp_dirs_if_needed(&mut self) -> Result<()> {
-        if self.current_uid.is_none() {
+        let Some(uid) = self.current_uid.as_ref() else {
             return Ok(());
-        }
+        };
         let today = chrono::Utc::now().format("%Y%m").to_string();
         if self.last_tmp_cleanup_day.as_deref() == Some(today.as_str()) {
             return Ok(());
         }
-        let paths = self.storage.get_storage_paths().await?;
-        let user_root = PathBuf::from(&paths.user_root);
+        // The first health tick can race the registry read. Cleanup needs only
+        // the existing root, never SQLite initialization or outbox migration.
+        let user_root = self
+            .storage
+            .read_scoped(uid.clone(), |store, owner| Ok(store.storage_paths(owner).user_root))
+            .await?;
         let tmp_root = user_root.join("files").join("tmp");
         if tmp_root.exists() {
             for entry in std::fs::read_dir(&tmp_root)
@@ -21766,6 +21770,37 @@ pub(crate) fn normalize_legacy_channel_type(channel_type: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn tmp_cleanup_uses_scoped_paths_without_preparing_messages() {
+        let (mut state, dir) = new_seeded_state("tmp_cleanup_paths").await;
+        // A fresh location with only the current user marker and temporary files.
+        state.storage.shutdown_and_wait().await;
+        let base = dir.join("cold");
+        state.storage = StorageHandle::start_at(base.clone()).unwrap();
+        state.current_uid = Some("10001".into());
+        let root = base.join("users/10001");
+        let old = root.join("files/tmp/200001");
+        let current = root.join("files/tmp").join(chrono::Utc::now().format("%Y%m").to_string());
+        let legacy = root.join("tmp");
+        for path in [&old, &current, &legacy] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        state.storage.save_current_uid("10002".into()).await.unwrap();
+        assert!(state.cleanup_tmp_dirs_if_needed().await.is_err());
+        assert!(old.exists() && legacy.exists());
+        assert!(state.last_tmp_cleanup_day.is_none());
+
+        state.storage.save_current_uid("10001".into()).await.unwrap();
+        state.cleanup_tmp_dirs_if_needed().await.unwrap();
+        assert!(current.exists());
+        assert!(!old.exists() && !legacy.exists());
+        assert!(!root.join("privchat.db").exists());
+        assert!(!root.join("queues").exists());
+        assert!(!base.join("users/10002").exists());
+        state.storage.shutdown_and_wait().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// 定向补齐失败不能变成空转：同一个 peer 退避后才重试，且**永远不会**
     /// 升级成全量 user sync（CONVERSATION_DEPENDENCY_READINESS_SPEC §5.2）。
