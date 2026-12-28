@@ -1202,6 +1202,12 @@ impl LocalStore {
         ] {
             let trimmed = value.map(str::trim).filter(|v| !v.is_empty());
             if let Some(v) = trimmed {
+                let previous = accounts
+                    .get(key.as_bytes())
+                    .map_err(|e| Error::Storage(format!("read account display field: {e}")))?;
+                if previous.as_deref() == Some(v.as_bytes()) {
+                    continue;
+                }
                 accounts
                     .insert(key.as_bytes(), v.as_bytes())
                     .map_err(|e| Error::Storage(format!("write account display name: {e}")))?;
@@ -1441,6 +1447,16 @@ impl LocalStore {
 
     fn clear_legacy_session(&self, uid: &str) -> Result<()> {
         let conn = self.conn_for_user(uid)?;
+        // A migrated account has no legacy credentials. Avoid acquiring the SQLite
+        // write lock for an empty table. Still remove every stale row synchronously.
+        let present: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM auth_session)", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| Error::Storage(format!("check legacy session: {e}")))?;
+        if !present {
+            return Ok(());
+        }
         conn.execute("DELETE FROM auth_session", [])
             .map_err(|e| Error::Storage(format!("clear legacy session: {e}")))?;
         Ok(())
@@ -6886,6 +6902,87 @@ mod tests {
         assert!(token_enc.is_some());
         let plain = token_enc.expect("access enc exists");
         assert_ne!(plain.as_ref(), login.token.as_bytes());
+    }
+
+    #[test]
+    fn empty_legacy_cleanup_does_not_request_a_writer() {
+        let store = test_store();
+        let uid = "30001";
+        {
+            let conn = store.conn_for_user(uid).unwrap();
+            conn.pragma_update(None, "query_only", true).unwrap();
+        }
+        store.clear_legacy_session(uid).unwrap();
+        let conn = store.conn_for_user(uid).unwrap();
+        assert!(conn.execute("DELETE FROM auth_session", []).is_err());
+    }
+
+    #[test]
+    fn unchanged_account_fields_emit_no_registry_writes() {
+        let store = test_store();
+        let uid = "30001";
+        store
+            .save_account_display_name(uid, Some("Alice"), Some("alice"), None, None)
+            .unwrap();
+        let accounts = store
+            .open_global_db()
+            .unwrap()
+            .open_tree(GLOBAL_TREE_ACCOUNTS)
+            .unwrap();
+        let mut events = accounts.watch_prefix(b"acct/30001/");
+        store
+            .save_account_display_name(uid, Some(" Alice "), Some("alice"), None, Some(" "))
+            .unwrap();
+        store
+            .save_account_display_name(uid, Some("Updated"), None, None, None)
+            .unwrap();
+        let event = events
+            .next_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(event, sled::Event::Insert { value, .. } if value.as_ref() == b"Updated"));
+        assert_eq!(
+            get_string(&accounts, LocalStore::k_acct_username(uid).as_bytes())
+                .unwrap()
+                .as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    #[ignore = "local write-path timing, use --nocapture"]
+    fn login_write_profile() {
+        let store = test_store();
+        let uid = "30001";
+        let login = LoginResult {
+            user_id: 30001,
+            token: "test-token".into(),
+            device_id: "device".into(),
+            refresh_token: None,
+            expires_at: 0,
+        };
+        for round in 0..6 {
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                store.save_login(uid, &login).unwrap();
+            }
+            let login_us = start.elapsed().as_micros();
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                store
+                    .save_account_display_name(
+                        uid,
+                        Some("Alice"),
+                        Some("alice"),
+                        Some("name"),
+                        Some("alice"),
+                    )
+                    .unwrap();
+            }
+            eprintln!(
+                "round={round} login100_us={login_us} profile100_us={}",
+                start.elapsed().as_micros()
+            );
+        }
     }
 
     // R8.7-impl — see privchat-sdk/docs/ACCOUNT_ACTIVE_AUDIT.md.
