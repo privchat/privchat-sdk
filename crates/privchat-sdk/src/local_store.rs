@@ -427,6 +427,11 @@ fn searchable_word_gate(message_type: i32, searchable_word: &str) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static USER_DB_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl LocalStore {
     fn current_user_file(&self) -> PathBuf {
         self.base_dir().join("current_user")
@@ -637,7 +642,7 @@ impl LocalStore {
             .lock()
             .map_err(|_| Error::Storage("sqlite cache lock poisoned".into()))?
             .remove(uid);
-        let ready = match cached {
+        let mut ready = match cached {
             Some(conn) if paths.db_path.is_file() => {
                 // Explicit ensure calls must still repair legacy user versions.
                 Self::repair_polluted_user_versions(&conn)?;
@@ -659,7 +664,7 @@ impl LocalStore {
             // 只有**确认旧队列已空**才记为完成。部分失败（比如某条缺
             // local_message_id）时不记，本进程后续任何一次触发都会继续搬——
             // 否则那几条消息要等到用户重启 App 才有人管。
-            match self.migrate_sled_queues_into_outbox(uid, &paths) {
+            match Self::migrate_prepared_queues(&mut ready, &paths) {
                 Ok(outcome) => {
                     if outcome.moved > 0 {
                         tracing::info!(
@@ -694,6 +699,8 @@ impl LocalStore {
     }
 
     fn init_user_db(&self, uid: &str, db_path: &Path) -> Result<Connection> {
+        #[cfg(test)]
+        USER_DB_OPENS.set(USER_DB_OPENS.get() + 1);
         let mut conn =
             Connection::open(db_path).map_err(|e| Error::Storage(format!("open db: {e}")))?;
         let key = Self::derive_encryption_key(uid);
@@ -4899,6 +4906,24 @@ impl LocalStore {
         route_key: Option<&str>,
     ) -> Result<()> {
         let mut conn = self.conn_for_user(uid)?;
+        Self::enqueue_on(
+            &mut conn,
+            local_message_id,
+            command_type,
+            channel_id,
+            payload,
+            route_key,
+        )
+    }
+
+    fn enqueue_on(
+        conn: &mut Connection,
+        local_message_id: u64,
+        command_type: &str,
+        channel_id: u64,
+        payload: &[u8],
+        route_key: Option<&str>,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tx = conn
             .transaction()
@@ -4964,11 +4989,18 @@ impl LocalStore {
     /// 幂等：靠 `command_id` 唯一约束；重复运行不会重复入队。搬完把 sled 里的
     /// 项删掉，避免下次启动再扫一遍。
     ///
-    /// 接 `paths` 而不是自己去 `ensure_user_storage`：它正是被
-    /// `ensure_user_storage` 调用的，回调过去就是无限递归。
+    /// 显式迁移已有用户库。冷启动走下方已准备好的连接，防止再次初始化。
     pub fn migrate_sled_queues_into_outbox(
         &self,
         uid: &str,
+        paths: &StoragePaths,
+    ) -> Result<SledQueueMigration> {
+        let mut conn = self.conn_for_user(uid)?;
+        Self::migrate_prepared_queues(&mut conn, paths)
+    }
+
+    fn migrate_prepared_queues(
+        conn: &mut Connection,
         paths: &StoragePaths,
     ) -> Result<SledQueueMigration> {
         let mut moved = 0usize;
@@ -5005,11 +5037,18 @@ impl LocalStore {
                 };
                 let message_id = u64::from_be_bytes(key);
                 // 本地行没了就没什么可发的了。
-                if self.get_message_by_id(uid, message_id)?.is_none() {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM message WHERE id = ?1)",
+                        params![message_id as i64],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| Error::Storage(format!("check legacy message: {e}")))?;
+                if !exists {
                     done.push(k.to_vec());
                     continue;
                 }
-                match self.outbox_enqueue(uid, message_id, command_type, 0, &v, None) {
+                match Self::enqueue_on(conn, message_id, command_type, 0, &v, None) {
                     Ok(()) => {
                         moved += 1;
                         done.push(k.to_vec());
@@ -5025,7 +5064,7 @@ impl LocalStore {
                             // 永久错误。隔离它——但**只有把消息标成失败真的落库了
                             // 才能删命令**：状态写失败还删命令的话，唯一的发送依据
                             // 没了，消息却还显示发送中，这是不可恢复的丢失。
-                            match self.update_message_status(uid, message_id, 3) {
+                            match Self::update_status_on(conn, message_id, 3) {
                                 Ok(()) => {
                                     quarantined += 1;
                                     tracing::warn!(
@@ -5320,6 +5359,10 @@ impl LocalStore {
 
     pub fn update_message_status(&self, uid: &str, message_id: u64, status: i32) -> Result<()> {
         let conn = self.conn_for_user(uid)?;
+        Self::update_status_on(&conn, message_id, status)
+    }
+
+    fn update_status_on(conn: &Connection, message_id: u64, status: i32) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let updated = conn
             .execute(
@@ -6970,6 +7013,50 @@ mod tests {
     /// 从旧版本升级：sled 队列里还没发出的命令必须被搬进 outbox。
     ///
     /// 不搬的话，那些消息永远没人消费——用户看到的就是几条永远「发送中」。
+    #[test]
+    fn cold_queue_migration_prepares_sqlite_once() {
+        let store = test_store();
+        let uid = "10003-sled-migrate";
+        let base = store.base_dir.as_ref().clone();
+        let input = NewMessage {
+            channel_id: 100,
+            channel_type: 1,
+            from_uid: 200,
+            message_type: 1,
+            content: "unsent when the app was upgraded".to_string(),
+            searchable_word: "x".to_string(),
+            setting: 0,
+            extra: "{}".to_string(),
+            mime_type: None,
+            media_downloaded: false,
+            thumb_status: 0,
+        };
+        let id = store
+            .create_local_message(uid, &input, 987_654)
+            .expect("create local message");
+
+        // 旧版本留下的队列项。
+        store
+            .test_seed_legacy_queue(uid, LegacyQueueKind::Normal, id, b"legacy-payload")
+            .expect("legacy push");
+        let other = store.create_local_message(uid, &input, 987_655).unwrap();
+        store
+            .test_seed_legacy_queue(uid, LegacyQueueKind::File, other, b"file")
+            .unwrap();
+        drop(store);
+
+        let reopened = LocalStore::open_at(base).unwrap();
+        super::USER_DB_OPENS.set(0);
+        reopened.ensure_user_storage(uid).unwrap();
+        assert_eq!(super::USER_DB_OPENS.get(), 1, "nested SQLite initialization");
+        for (kind, expected) in [("message", id), ("attachment", other)] {
+            let rows = reopened.outbox_peek(uid, kind, 10, i64::MAX).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, expected);
+        }
+        drop(reopened);
+    }
+
     #[test]
     fn legacy_sled_queue_items_are_migrated_into_the_outbox() {
         let store = test_store();
