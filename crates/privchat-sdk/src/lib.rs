@@ -4179,7 +4179,7 @@ impl AntiEntropyPage {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AntiEntropyObservation {
+pub(crate) struct AntiEntropyObservation {
     key: (u64, i32),
     local_pts: u64,
     server_pts: Option<u64>,
@@ -4629,11 +4629,7 @@ impl State {
 
     async fn channel_sync_snapshot(&self, id: u64, kind: i32) -> Result<ChannelSyncSnapshot> {
         self.current_uid_required()?;
-        Ok(ChannelSyncSnapshot {
-            local_pts: self.read_pts(Self::resume_channel_pts_key(id, kind)).await?.unwrap_or(0),
-            server_pts: self.read_pts(Self::server_pts_key(id, kind)).await?,
-            unread: self.storage.get_channel_unread_count(id, kind).await?,
-        })
+        self.storage.channel_snapshot(id, kind).await
     }
 
     async fn load_resume_channel_pts(&self, channel_id: u64, channel_type: i32) -> Option<u64> {
@@ -10364,6 +10360,11 @@ impl State {
         channel_id: u64,
         channel_type: i32,
     ) -> Result<()> {
+        // Skip presentation joins only when the persisted zero is already
+        // proven by the read cursor. Never infer a contiguous PTS from it.
+        if self.storage.covered_zero(channel_id, channel_type).await? {
+            return Ok(());
+        }
         let Some(channel) = self.storage.get_channel_by_id(channel_id).await? else {
             return Ok(());
         };
@@ -10434,7 +10435,13 @@ impl State {
         // This runs inline on the SDK actor. Keep each slice small enough that
         // a channel/message command arriving just after the tick is not trapped
         // behind a large scan. Throughput comes from repeated ticks, not a burst.
-        const PAGE_SIZE: usize = 25;
+        let page_size = if self.convergence_run.as_ref()
+            .is_some_and(|scan| scan.run.fast_bootstrap(self.network_hint))
+        {
+            64
+        } else {
+            25
+        };
         const WIFI_DIFFERENCE_BUDGET: usize = 1;
         const CELLULAR_DIFFERENCE_BUDGET: usize = 1;
 
@@ -10453,7 +10460,7 @@ impl State {
         let mut channels = match &cached {
             Some(page) => page.iter().map(|row| row.key).collect(),
             None => self.storage
-                .list_channel_identifiers_after(after_channel_id, after_channel_type, PAGE_SIZE)
+                .list_channel_identifiers_after(after_channel_id, after_channel_type, page_size)
                 .await?,
         };
         if channels.is_empty() && after_channel_id != 0 && self.convergence_run.is_none() {
@@ -10462,7 +10469,7 @@ impl State {
             self.save_anti_entropy_cursor(0, -1).await?;
             channels = self
                 .storage
-                .list_channel_identifiers_after(0, -1, PAGE_SIZE)
+                .list_channel_identifiers_after(0, -1, page_size)
                 .await?;
         }
         if channels.is_empty() {
@@ -10483,24 +10490,7 @@ impl State {
         } else {
             WIFI_DIFFERENCE_BUDGET
         };
-        let mut observations = if let Some(mut page) = cached {
-            // Revalidate only through the first deferred row. Foreground reads
-            // or pushes may have closed gaps while this page was waiting.
-            let mut stale = 0;
-            for row in &mut page {
-                let (id, kind) = row.key;
-                row.local_pts = self.load_resume_channel_pts(id, kind).await.unwrap_or(0);
-                if let Some(head) = row.server_pts {
-                    let latest = self.read_pts(Self::server_pts_key(id, kind)).await?;
-                    row.server_pts = Some(head.max(latest.unwrap_or(0)));
-                    if row.server_pts > Some(row.local_pts) {
-                        stale += 1;
-                        if stale > budget {
-                            break;
-                        }
-                    }
-                }
-            }
+        let page = if let Some(page) = cached {
             page
         } else {
             let remote = self.batch_get_channel_pts(channels.clone()).await?;
@@ -10509,21 +10499,13 @@ impl State {
                 .into_iter()
                 .map(|row| ((row.channel_id, i32::from(row.channel_type)), row.current_pts))
                 .collect();
-            let mut page = Vec::with_capacity(channels.len());
-            for &(id, kind) in &channels {
-                let local_pts = self.load_resume_channel_pts(id, kind).await.unwrap_or(0);
-                let server_pts = remote_pts.get(&(id, kind)).copied();
-                if let Some(head) = server_pts {
-                    self.observe_server_pts(id, kind, head).await?;
-                }
-                page.push(AntiEntropyObservation {
-                    key: (id, kind),
-                    local_pts,
-                    server_pts,
-                });
-            }
-            page
+            channels.iter().map(|&key| AntiEntropyObservation {
+                key,
+                local_pts: 0,
+                server_pts: remote_pts.get(&key).copied(),
+            }).collect()
         };
+        let mut observations = self.storage.observe_page(page, from_cache, budget).await?;
         let plan = plan_anti_entropy_page(&observations, budget);
         let mut messages_applied = 0usize;
         for key in plan.repair.iter().copied() {
@@ -10542,7 +10524,7 @@ impl State {
                 self.save_anti_entropy_cursor(channel_id, channel_type)
                     .await?;
             }
-        } else if !from_cache && channels.len() < PAGE_SIZE {
+        } else if !from_cache && channels.len() < page_size {
             // 已消费末页，当前周期完整结束。
             cycle_completed = true;
             self.save_anti_entropy_cursor(0, -1).await?;
@@ -15207,12 +15189,6 @@ impl PrivchatSdk {
                         let cached_bootstrap = state.convergence_run.as_ref().is_some_and(|scan| {
                             !scan.pending.is_empty() && scan.run.fast_bootstrap(state.network_hint)
                         });
-                        if state.network_hint == NetworkHint::Cellular {
-                            convergence_tick.reset_after(Duration::from_millis(300));
-                        } else if state.convergence_run.as_ref().is_some_and(|scan| scan.pending.is_empty()) {
-                            // Rate-limit new PTS queries. Drain cached work in shorter, interruptible slices.
-                            convergence_tick.reset_after(Duration::from_millis(100));
-                        }
                         // Phase 3 后台收敛：一次一小批 stale 频道（run_anti_entropy_once
                         // 内部用 batch_get_channel_pts 批量比对 + WiFi/蜂窝预算）。
                         // 失败只退避重试，**不动 readiness** —— 用户此刻能正常收发。
@@ -15224,6 +15200,14 @@ impl PrivchatSdk {
                             && state.convergence_run.is_some()
                         {
                             continue;
+                        }
+                        // Charge the page interval only when a foreground command
+                        // hasn't already won this tick.
+                        if state.network_hint == NetworkHint::Cellular {
+                            convergence_tick.reset_after(Duration::from_millis(300));
+                        } else if state.convergence_run.as_ref().is_some_and(|scan| scan.pending.is_empty()) {
+                            // Rate-limit new PTS queries. Drain cached work in shorter, interruptible slices.
+                            convergence_tick.reset_after(Duration::from_millis(100));
                         }
                         if state.session_state == SessionState::Authenticated
                             && state.convergence_run.is_some()
@@ -23762,6 +23746,40 @@ mod tests {
         // RPC rather than advancing its cursor from the untrusted target version.
         assert!(state.apply_entity_invalidation_push(&push("1:20")).await.is_err());
         assert!(state.load_resume_channel_pts(20, 1).await.is_none());
+        state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pts_page_rechecks_cached_prefix_without_overwriting_newer_heads() {
+        let (state, dir) = new_seeded_state("batch-pts").await;
+        let page = (1..=64).map(|id| AntiEntropyObservation {
+            key: (id, 2), local_pts: 42, server_pts: (id != 2).then_some(7),
+        }).collect();
+        let fresh = state.storage.observe_page(page, false, 1).await.unwrap();
+        assert!(fresh.iter().all(|r| r.local_pts == 0));
+        assert_eq!(state.channel_sync_snapshot(2, 2).await.unwrap().server_pts, None);
+        assert_eq!(state.channel_sync_snapshot(64, 2).await.unwrap().server_pts, Some(7));
+        state.save_resume_channel_pts(1, 2, 7).await.unwrap();
+        state.observe_server_pts(3, 2, 11).await.unwrap();
+        let cached = state.storage.observe_page(fresh, true, 1).await.unwrap();
+        assert_eq!(cached[0].local_pts, 7);
+        assert_eq!(cached[2].server_pts, Some(11));
+        assert_eq!(plan_anti_entropy_page(&cached, 1).repair, [(3, 2)]);
+        assert_eq!(state.channel_sync_snapshot(3, 2).await.unwrap().server_pts, Some(11));
+        state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_cursor_aborts_the_entire_observation_batch() {
+        let (state, dir) = new_seeded_state("batch-invalid").await;
+        state.storage.kv_put(super::State::resume_channel_pts_key(2, 2), b"invalid".to_vec()).await.unwrap();
+        let page = (1..=2).map(|id| AntiEntropyObservation {
+            key: (id, 2), local_pts: 0, server_pts: Some(9),
+        }).collect();
+        assert!(state.storage.observe_page(page, false, 1).await.is_err());
+        assert_eq!(state.channel_sync_snapshot(1, 2).await.unwrap().server_pts, None);
         state.storage.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

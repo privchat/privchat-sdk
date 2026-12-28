@@ -565,6 +565,18 @@ enum StorageCmd {
         value: Vec<u8>,
         resp: oneshot::Sender<Result<()>>,
     },
+    ObservePage {
+        page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize,
+        resp: oneshot::Sender<Result<Vec<crate::AntiEntropyObservation>>>,
+    },
+    ChannelSnapshot {
+        id: u64, kind: i32,
+        resp: oneshot::Sender<Result<crate::ChannelSyncSnapshot>>,
+    },
+    CoveredZero {
+        id: u64, kind: i32,
+        resp: oneshot::Sender<Result<bool>>,
+    },
     KvGet {
         key: String,
         resp: oneshot::Sender<Result<Option<Vec<u8>>>>,
@@ -2089,6 +2101,27 @@ impl StorageHandle {
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
 
+    pub(crate) async fn observe_page(&self, page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize) -> Result<Vec<crate::AntiEntropyObservation>> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ObservePage { page, cached, budget, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
+    pub(crate) async fn channel_snapshot(&self, id: u64, kind: i32) -> Result<crate::ChannelSyncSnapshot> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ChannelSnapshot { id, kind, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
+    pub(crate) async fn covered_zero(&self, id: u64, kind: i32) -> Result<bool> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::CoveredZero { id, kind, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
     pub async fn kv_get(&self, key: String) -> Result<Option<Vec<u8>>> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
@@ -3026,6 +3059,15 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::KvPut { key, value, resp } => {
             with_uid!(resp, |uid| store.kv_put(&uid, &key, &value));
+        }
+        StorageCmd::ObservePage { page, cached, budget, resp } => {
+            with_uid!(resp, |uid| store.observe_page(&uid, page, cached, budget));
+        }
+        StorageCmd::ChannelSnapshot { id, kind, resp } => {
+            with_uid!(resp, |uid| store.channel_snapshot(&uid, id, kind));
+        }
+        StorageCmd::CoveredZero { id, kind, resp } => {
+            with_uid!(resp, |uid| store.covered_zero(&uid, id, kind));
         }
         StorageCmd::KvGet { key, resp } => {
             with_uid!(resp, |uid| store.kv_get(&uid, &key));

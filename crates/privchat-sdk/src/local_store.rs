@@ -2364,7 +2364,7 @@ impl LocalStore {
     ) -> Result<Vec<StoredMessage>> {
         let conn = self.conn_for_user(uid)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT
                     m.id, m.server_message_id, m.channel_id, m.channel_type, m.from_uid, m.type,
                     m.content, m.status, m.created_at, m.updated_at, m.extra, m.local_message_id,
@@ -3144,11 +3144,11 @@ impl LocalStore {
     ) -> Result<Vec<(u64, i32)>> {
         let conn = self.conn_for_user(uid)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT channel_id, channel_type
                  FROM channel
                  WHERE COALESCE(is_deleted, 0) = 0
-                   AND (channel_id > ?1 OR (channel_id = ?1 AND channel_type > ?2))
+                   AND (channel_id, channel_type) > (?1, ?2)
                  ORDER BY channel_id ASC, channel_type ASC
                  LIMIT ?3",
             )
@@ -5760,8 +5760,9 @@ impl LocalStore {
     ) -> Result<i32> {
         let conn = self.conn_for_user(uid)?;
         let from_channel = conn
+            .prepare_cached("SELECT unread_count FROM channel WHERE channel_id = ?1 LIMIT 1")
+            .map_err(|e| Error::Storage(format!("prepare channel unread_count: {e}")))?
             .query_row(
-                "SELECT unread_count FROM channel WHERE channel_id = ?1 LIMIT 1",
                 params![channel_id as i64],
                 |r| r.get::<_, i32>(0),
             )
@@ -5934,6 +5935,73 @@ impl LocalStore {
         hasher.update(uid.as_bytes());
         let result = hasher.finalize();
         hex::encode(result)
+    }
+
+    fn read_channel_pts(tree: &sled::Tree, key: &str) -> Result<Option<u64>> {
+        let Some(bytes) = tree.get(key.as_bytes())
+            .map_err(|e| Error::Storage(format!("read channel PTS: {e}")))? else {
+            return Ok(None);
+        };
+        std::str::from_utf8(&bytes).ok().and_then(|s| s.trim().parse().ok())
+            .map(Some).ok_or_else(|| Error::Storage("invalid channel PTS".into()))
+    }
+
+    pub(crate) fn channel_snapshot(&self, uid: &str, id: u64, kind: i32) -> Result<crate::ChannelSyncSnapshot> {
+        let tree = self.account_tree(uid, ACCOUNT_TREE_KV)?;
+        Ok(crate::ChannelSyncSnapshot {
+            local_pts: Self::read_channel_pts(&tree, &crate::State::resume_channel_pts_key(id, kind))?.unwrap_or(0),
+            server_pts: Self::read_channel_pts(&tree, &crate::State::server_pts_key(id, kind))?,
+            unread: self.get_channel_unread_count(uid, id, kind)?,
+        })
+    }
+
+    // One storage actor turn per page. Fresh pages publish only actual remote
+    // observations. Cached pages revalidate through the first deferred gap.
+    pub(crate) fn observe_page(
+        &self, uid: &str, mut page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize,
+    ) -> Result<Vec<crate::AntiEntropyObservation>> {
+        let tree = self.account_tree(uid, ACCOUNT_TREE_KV)?;
+        let mut writes = sled::Batch::default();
+        let mut changed = false;
+        let mut stale = 0;
+        for row in &mut page {
+            let (id, kind) = row.key;
+            row.local_pts = Self::read_channel_pts(&tree, &crate::State::resume_channel_pts_key(id, kind))?.unwrap_or(0);
+            let Some(head) = row.server_pts else { continue };
+            let key = crate::State::server_pts_key(id, kind);
+            let previous = Self::read_channel_pts(&tree, &key)?;
+            if cached {
+                let latest = head.max(previous.unwrap_or(0));
+                row.server_pts = Some(latest);
+                if latest > row.local_pts {
+                    stale += 1;
+                    if stale > budget { break; }
+                }
+            } else if previous != Some(head) {
+                writes.insert(key.into_bytes(), head.to_string().into_bytes());
+                changed = true;
+            }
+        }
+        if changed {
+            tree.apply_batch(writes).map_err(|e| Error::Storage(format!("store server heads: {e}")))?;
+        }
+        Ok(page)
+    }
+
+    pub(crate) fn covered_zero(&self, uid: &str, id: u64, kind: i32) -> Result<bool> {
+        let conn = self.conn_for_user(uid)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM channel c JOIN channel_extra e
+                 ON e.channel_id=c.channel_id AND e.channel_type=c.channel_type
+                 WHERE c.channel_id=?1 AND c.channel_type=?2 AND c.unread_count=0
+                 AND COALESCE(c.is_deleted,0)=0 AND e.keep_pts >= (
+                     SELECT MAX(pts) FROM message WHERE channel_id=?1 AND channel_type=?2
+                 )
+             )"
+        ).map_err(|e| Error::Storage(format!("prepare covered unread: {e}")))?;
+        stmt.query_row(params![id as i64, kind], |r| r.get(0))
+            .map_err(|e| Error::Storage(format!("read covered unread: {e}")))
     }
 
     pub fn kv_put(&self, uid: &str, key: &str, value: &[u8]) -> Result<()> {
@@ -9164,6 +9232,11 @@ mod tests {
             .expect("get persisted channel")
             .expect("channel exists");
         assert_eq!(persisted.unread_count, 0);
+        assert!(store.covered_zero(uid, channel_id, channel_type).unwrap());
+        assert!(!store.covered_zero(uid, channel_id, 2).unwrap());
+        store.conn_for_user(uid).unwrap()
+            .execute("UPDATE channel_extra SET keep_pts=0 WHERE channel_id=9301", []).unwrap();
+        assert!(!store.covered_zero(uid, channel_id, channel_type).unwrap());
     }
 
     #[test]
