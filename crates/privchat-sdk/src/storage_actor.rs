@@ -133,6 +133,10 @@ enum StorageCmd {
         input: UpsertChannelInput,
         resp: oneshot::Sender<Result<()>>,
     },
+    UpsertChannelBatch {
+        input: Vec<UpsertChannelInput>,
+        resp: oneshot::Sender<Result<()>>,
+    },
     GetChannelById {
         channel_id: u64,
         resp: oneshot::Sender<Result<Option<StoredChannel>>>,
@@ -438,6 +442,10 @@ enum StorageCmd {
         input: UpsertGroupInput,
         resp: oneshot::Sender<Result<()>>,
     },
+    UpsertGroupBatch {
+        input: Vec<UpsertGroupInput>,
+        resp: oneshot::Sender<Result<()>>,
+    },
     GetGroupById {
         group_id: u64,
         resp: oneshot::Sender<Result<Option<StoredGroup>>>,
@@ -558,6 +566,18 @@ enum StorageCmd {
         key: String,
         value: Vec<u8>,
         resp: oneshot::Sender<Result<()>>,
+    },
+    ObservePage {
+        page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize,
+        resp: oneshot::Sender<Result<Vec<crate::AntiEntropyObservation>>>,
+    },
+    ChannelSnapshot {
+        id: u64, kind: i32,
+        resp: oneshot::Sender<Result<crate::ChannelSyncSnapshot>>,
+    },
+    CoveredZero {
+        id: u64, kind: i32,
+        resp: oneshot::Sender<Result<bool>>,
     },
     KvGet {
         key: String,
@@ -874,6 +894,16 @@ impl StorageHandle {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
             .send(StorageCmd::UpsertChannel {
+                input,
+                resp: resp_tx,
+            })
+            .map_err(|_| Error::ActorClosed)?;
+        resp_rx.await.map_err(|_| Error::ActorClosed)?
+    }
+    pub async fn upsert_channel_batch(&self, input: Vec<UpsertChannelInput>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(StorageCmd::UpsertChannelBatch {
                 input,
                 resp: resp_tx,
             })
@@ -1722,6 +1752,16 @@ impl StorageHandle {
             .map_err(|_| Error::ActorClosed)?;
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
+    pub async fn upsert_group_batch(&self, input: Vec<UpsertGroupInput>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(StorageCmd::UpsertGroupBatch {
+                input,
+                resp: resp_tx,
+            })
+            .map_err(|_| Error::ActorClosed)?;
+        resp_rx.await.map_err(|_| Error::ActorClosed)?
+    }
 
     pub async fn get_group_by_id(&self, group_id: u64) -> Result<Option<StoredGroup>> {
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -2067,6 +2107,27 @@ impl StorageHandle {
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
 
+    pub(crate) async fn observe_page(&self, page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize) -> Result<Vec<crate::AntiEntropyObservation>> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ObservePage { page, cached, budget, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
+    pub(crate) async fn channel_snapshot(&self, id: u64, kind: i32) -> Result<crate::ChannelSyncSnapshot> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ChannelSnapshot { id, kind, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
+    pub(crate) async fn covered_zero(&self, id: u64, kind: i32) -> Result<bool> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::CoveredZero { id, kind, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
     pub async fn kv_get(&self, key: String) -> Result<Option<Vec<u8>>> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
@@ -2304,6 +2365,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::UpsertChannel { input, resp } => {
             with_uid!(resp, |uid| store.upsert_channel(&uid, &input));
+        }
+        StorageCmd::UpsertChannelBatch { input, resp } => {
+            with_uid!(resp, |uid| store.upsert_channel_batch(&uid, &input));
         }
         StorageCmd::GetChannelById { channel_id, resp } => {
             with_uid!(resp, |uid| store.get_channel_by_id(&uid, channel_id));
@@ -2812,6 +2876,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::UpsertGroup { input, resp } => {
             with_uid!(resp, |uid| store.upsert_group(&uid, &input));
         }
+        StorageCmd::UpsertGroupBatch { input, resp } => {
+            with_uid!(resp, |uid| store.upsert_group_batch(&uid, &input));
+        }
         StorageCmd::GetGroupById { group_id, resp } => {
             with_uid!(resp, |uid| store.get_group_by_id(&uid, group_id));
         }
@@ -2994,6 +3061,15 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::KvPut { key, value, resp } => {
             with_uid!(resp, |uid| store.kv_put(&uid, &key, &value));
+        }
+        StorageCmd::ObservePage { page, cached, budget, resp } => {
+            with_uid!(resp, |uid| store.observe_page(&uid, page, cached, budget));
+        }
+        StorageCmd::ChannelSnapshot { id, kind, resp } => {
+            with_uid!(resp, |uid| store.channel_snapshot(&uid, id, kind));
+        }
+        StorageCmd::CoveredZero { id, kind, resp } => {
+            with_uid!(resp, |uid| store.covered_zero(&uid, id, kind));
         }
         StorageCmd::KvGet { key, resp } => {
             with_uid!(resp, |uid| store.kv_get(&uid, &key));
