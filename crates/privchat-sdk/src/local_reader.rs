@@ -9,18 +9,22 @@ pub struct LocalReader {
 }
 
 impl PrivchatSdk {
-    pub async fn local_reader(&self) -> Result<Option<LocalReader>> {
+    pub(crate) async fn ready_storage(&self) -> Result<StorageHandle> {
         self.ensure_running()?;
         let mut ready = self.local_storage.clone();
-        let storage = loop {
+        loop {
             if let Some(storage) = ready.borrow().clone() {
-                break storage;
+                return Ok(storage);
             }
             ready
                 .changed()
                 .await
                 .map_err(|_| self.actor_channel_error())?;
-        };
+        }
+    }
+
+    pub async fn local_reader(&self) -> Result<Option<LocalReader>> {
+        let storage = self.ready_storage().await?;
         let Some(owner_uid) = storage.load_current_uid().await? else {
             return Ok(None);
         };

@@ -3646,6 +3646,7 @@ enum Command {
         resp: oneshot::Sender<Result<()>>,
     },
     GetUserById {
+        queued: std::time::Instant,
         user_id: u64,
         resp: oneshot::Sender<Result<Option<StoredUser>>>,
     },
@@ -3808,8 +3809,10 @@ enum Command {
     GetUserStoragePaths {
         resp: oneshot::Sender<Result<UserStoragePaths>>,
     },
-    ListLocalAccounts {
-        resp: oneshot::Sender<Result<Vec<LocalAccountSummary>>>,
+    #[cfg(test)]
+    PauseForRegistryTest {
+        started: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
     },
     SetCurrentUid {
         uid: String,
@@ -17769,11 +17772,16 @@ impl PrivchatSdk {
                         .await;
                         let _ = resp.send(result);
                     }
-                    Command::GetUserById { user_id, resp } => {
+                    Command::GetUserById { user_id, resp, queued } => {
+                        let start = std::time::Instant::now();
                         let result = match state.current_uid_required() {
                             Ok(_) => state.storage.get_user_by_id(user_id).await,
                             Err(e) => Err(e),
                         };
+                        if actor_logs_enabled() {
+                            eprintln!("[SDK.profile] queue_us={} execute_us={}",
+                                (start - queued).as_micros(), start.elapsed().as_micros());
+                        }
                         let _ = resp.send(result);
                     }
                     Command::ListUsersByIds { user_ids, resp } => {
@@ -18182,28 +18190,10 @@ impl PrivchatSdk {
                         };
                         let _ = resp.send(result);
                     }
-                    Command::ListLocalAccounts { resp } => {
-                        let result = state.storage.list_local_accounts().await.map(
-                            |(active_uid, entries)| {
-                                entries
-                                    .into_iter()
-                                    .map(|entry| LocalAccountSummary {
-                                        is_active: active_uid
-                                            .as_ref()
-                                            .map(|uid| uid == &entry.uid)
-                                            .unwrap_or(false),
-                                        uid: entry.uid,
-                                        created_at: entry.created_at,
-                                        last_login_at: entry.last_login_at,
-                                        display_name: entry.display_name.clone(),
-                                        username: entry.username.clone(),
-                                        login_mode: entry.login_mode.clone(),
-                                        login_identifier: entry.login_identifier.clone(),
-                                    })
-                                    .collect::<Vec<_>>()
-                            },
-                        );
-                        let _ = resp.send(result);
+                    #[cfg(test)]
+                    Command::PauseForRegistryTest { started, resume } => {
+                        let _ = started.send(());
+                        let _ = resume.await;
                     }
                     Command::SetCurrentUid { uid, resp } => {
                         // 只能在「还没有活跃会话」时用来选定账号。对一个正在运行的
@@ -20905,6 +20895,7 @@ impl PrivchatSdk {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
             .send(Command::GetUserById {
+                queued: std::time::Instant::now(),
                 user_id,
                 resp: resp_tx,
             })
@@ -21519,13 +21510,35 @@ impl PrivchatSdk {
     }
 
     pub async fn list_local_accounts(&self) -> Result<Vec<LocalAccountSummary>> {
-        self.ensure_running()?;
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(Command::ListLocalAccounts { resp: resp_tx })
-            .await
-            .map_err(|_| self.actor_channel_error())?;
-        resp_rx.await.map_err(|_| self.actor_channel_error())?
+        // Global snapshot serialized with registry writes by the storage actor.
+        let start = std::time::Instant::now();
+        let storage = self.ready_storage().await?;
+        let ready = std::time::Instant::now();
+        let result = storage.list_local_accounts().await.map(
+            |(active_uid, entries)| {
+                entries
+                    .into_iter()
+                    .map(|entry| LocalAccountSummary {
+                        is_active: active_uid
+                            .as_ref()
+                            .map(|uid| uid == &entry.uid)
+                            .unwrap_or(false),
+                        uid: entry.uid,
+                        created_at: entry.created_at,
+                        last_login_at: entry.last_login_at,
+                        display_name: entry.display_name,
+                        username: entry.username,
+                        login_mode: entry.login_mode,
+                        login_identifier: entry.login_identifier,
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        if actor_logs_enabled() {
+            eprintln!("[SDK.registry] ready_us={} execute_us={}",
+                (ready - start).as_micros(), ready.elapsed().as_micros());
+        }
+        result
     }
 
     pub async fn set_current_uid(&self, uid: String) -> Result<()> {
@@ -22183,6 +22196,36 @@ mod tests {
     // 指出「先拆旧会话、再落盘」的顺序会留下半切换状态，而这条不变量只有让
     // 真实的 IO 失败才验得到——传一个不存在的 uid 走的是更早的校验分支，
     // 改坏顺序也照样提前返回，抓不到回归。
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_bypasses_pending_network_command() {
+        let (sdk, dir) = new_seeded_sdk("registry-queue").await;
+        let (started, waiting) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        sdk.tx
+            .send(Command::PauseForRegistryTest { started, resume: paused })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+
+        // Poll a session-bound command first. It must stay queued until resume.
+        let profile = sdk.get_user_by_id(10001);
+        tokio::pin!(profile);
+        let registry = tokio::select! {
+            biased;
+            _ = &mut profile => panic!("profile bypassed the suspended session actor"),
+            rows = tokio::time::timeout(Duration::from_secs(2), sdk.list_local_accounts()) => rows,
+        };
+        resume.send(()).unwrap();
+        profile.await.unwrap();
+        let rows = registry.unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_active);
+        assert_eq!(rows[0].uid, "10001");
+        sdk.shutdown().await;
+        assert!(matches!(sdk.list_local_accounts().await, Err(Error::Shutdown)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// 目标账号的 session 读不出来时：整条切换必须失败，且旧账号**一点都没动**。
     ///

@@ -89,6 +89,7 @@ enum StorageCmd {
         resp: oneshot::Sender<Result<()>>,
     },
     ListLocalAccounts {
+        queued: std::time::Instant,
         resp: oneshot::Sender<Result<(Option<String>, Vec<LocalAccountEntry>)>>,
     },
     FlushUser {
@@ -392,6 +393,7 @@ enum StorageCmd {
         resp: oneshot::Sender<Result<()>>,
     },
     GetUserById {
+        queued: std::time::Instant,
         user_id: u64,
         resp: oneshot::Sender<Result<Option<StoredUser>>>,
     },
@@ -753,7 +755,10 @@ impl StorageHandle {
     pub async fn list_local_accounts(&self) -> Result<(Option<String>, Vec<LocalAccountEntry>)> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
-            .send(StorageCmd::ListLocalAccounts { resp: resp_tx })
+            .send(StorageCmd::ListLocalAccounts {
+                queued: std::time::Instant::now(),
+                resp: resp_tx,
+            })
             .map_err(|_| Error::ActorClosed)?;
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
@@ -1596,6 +1601,7 @@ impl StorageHandle {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
             .send(StorageCmd::GetUserById {
+                queued: std::time::Instant::now(),
                 user_id,
                 resp: resp_tx,
             })
@@ -2240,8 +2246,14 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::WipeUserFull { uid, resp } => {
             let _ = resp.send(store.wipe_user_full(&uid));
         }
-        StorageCmd::ListLocalAccounts { resp } => {
-            let _ = resp.send(store.list_local_accounts());
+        StorageCmd::ListLocalAccounts { resp, queued } => {
+            let start = std::time::Instant::now();
+            let result = store.list_local_accounts();
+            if crate::actor_logs_enabled() {
+                eprintln!("[SDK.storage.ListLocalAccounts] queue_us={} read_us={}",
+                    (start - queued).as_micros(), start.elapsed().as_micros());
+            }
+            let _ = resp.send(result);
         }
         StorageCmd::FlushUser { uid, resp } => {
             let _ = resp.send(store.flush_user(&uid));
@@ -2760,8 +2772,17 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         } => {
             with_uid!(resp, |uid| store.update_user_alias(&uid, user_id, alias));
         }
-        StorageCmd::GetUserById { user_id, resp } => {
-            with_uid!(resp, |uid| store.get_user_by_id(&uid, user_id));
+        StorageCmd::GetUserById { user_id, resp, queued } => {
+            let start = std::time::Instant::now();
+            let result = store.load_current_uid().and_then(|uid| {
+                let uid = uid.ok_or_else(|| Error::InvalidState("current uid is not set".to_string()))?;
+                store.get_user_by_id(&uid, user_id)
+            });
+            if crate::actor_logs_enabled() {
+                eprintln!("[SDK.storage.GetUserById] queue_us={} read_us={}",
+                    (start - queued).as_micros(), start.elapsed().as_micros());
+            }
+            let _ = resp.send(result);
         }
         StorageCmd::ListUsersByIds { user_ids, resp } => {
             with_uid!(resp, |uid| store.list_users_by_ids(&uid, &user_ids));
