@@ -4124,8 +4124,8 @@ impl ConvergenceRun {
 
 // Limit the start rate of successive cached repairs. Time in the network and
 // local store already counts towards the interval. Do not accumulate tick debt.
-fn cached_repair_delay(elapsed: Duration) -> Duration {
-    Duration::from_millis(4).saturating_sub(elapsed)
+fn cached_repair_delay(elapsed: Duration, count: usize) -> Duration {
+    Duration::from_millis(4 * count as u64).saturating_sub(elapsed)
 }
 
 impl SessionState {
@@ -4222,6 +4222,20 @@ struct AntiEntropyPlan {
     /// 跳过它们是对的（否则游标卡死），但**必须计数**：服务端数据缺失、
     /// 已删除频道、本地脏数据会被同一条路径吞掉，不记数就看不出异常规模。
     unknown_channels: usize,
+}
+
+// A deep or duplicated channel must keep the single-channel slice. The
+// storage actor refreshed at least budget + 1 stale rows before planning.
+fn bootstrap_repair_plan(rows: &[AntiEntropyObservation], budget: usize) -> AntiEntropyPlan {
+    let plan = plan_anti_entropy_page(rows, budget.min(2));
+    if let [a, b] = plan.repair.as_slice() {
+        if a == b || rows[..plan.consumed].iter().any(|row| {
+            row.server_pts.unwrap_or(0).saturating_sub(row.local_pts) > 4
+        }) {
+            return plan_anti_entropy_page(rows, 1);
+        }
+    }
+    plan
 }
 
 fn plan_anti_entropy_page(
@@ -10297,7 +10311,7 @@ impl State {
         channel_type: i32,
     ) -> Result<usize> {
         let local_pts = self.load_resume_channel_pts(channel_id, channel_type).await.unwrap_or(0);
-        self.resume_channel_difference_from(channel_id, channel_type, local_pts).await
+        self.resume_channel_difference_from(channel_id, channel_type, local_pts, None).await
     }
 
     async fn resume_channel_difference_from(
@@ -10305,6 +10319,7 @@ impl State {
         channel_id: u64,
         channel_type: i32,
         mut last_pts: u64,
+        mut prefetched: Option<GetDifferenceResponse>,
     ) -> Result<usize> {
         let scope = Some(format!("{channel_type}:{channel_id}"));
         let mut total_applied = 0usize;
@@ -10317,10 +10332,12 @@ impl State {
                     channel_id, channel_type
                 )));
             }
-            let response = match self
-                .get_difference(channel_id, channel_type, last_pts, Some(200))
-                .await
-            {
+            let response = match if let Some(page) = prefetched.take() {
+                self.observe_server_pts(channel_id, channel_type, page.current_pts).await?;
+                Ok(page)
+            } else {
+                self.get_difference(channel_id, channel_type, last_pts, Some(200)).await
+            } {
                 Ok(resp) => resp,
                 Err(err) => {
                     if Self::classify_resume_error(&err)
@@ -10469,15 +10486,9 @@ impl State {
         // This runs inline on the SDK actor. Keep each slice small enough that
         // a channel/message command arriving just after the tick is not trapped
         // behind a large scan. Throughput comes from repeated ticks, not a burst.
-        let page_size = if self.convergence_run.as_ref()
-            .is_some_and(|scan| scan.run.fast_bootstrap(self.network_hint))
-        {
-            64
-        } else {
-            25
-        };
-        const WIFI_DIFFERENCE_BUDGET: usize = 1;
-        const CELLULAR_DIFFERENCE_BUDGET: usize = 1;
+        let fast = self.convergence_run.as_ref()
+            .is_some_and(|scan| scan.run.fast_bootstrap(self.network_hint));
+        let page_size = if fast { 64 } else { 25 };
 
         if self.session_state != SessionState::Authenticated || !self.bootstrap_completed {
             return Ok(AntiEntropyPage::idle());
@@ -10519,11 +10530,7 @@ impl State {
             });
         }
 
-        let budget = if self.network_hint == NetworkHint::Cellular {
-            CELLULAR_DIFFERENCE_BUDGET
-        } else {
-            WIFI_DIFFERENCE_BUDGET
-        };
+        let budget = if from_cache && fast && self.transport.is_some() { 2 } else { 1 };
         let page = if let Some(page) = cached {
             page
         } else {
@@ -10540,16 +10547,42 @@ impl State {
             }).collect()
         };
         let mut observations = self.storage.observe_page(page, from_cache, budget).await?;
-        let plan = plan_anti_entropy_page(&observations, budget);
+        let plan = bootstrap_repair_plan(&observations, budget);
         let mut messages_applied = 0usize;
-        for key in plan.repair.iter().copied() {
-            // This actor refreshed each selected cursor in this very slice,
-            // including on cached pages. Never use the remote head as a cursor.
-            let row = observations.iter().find(|row| row.key == key)
-                .expect("repair keys are selected from this page");
-            messages_applied += self
-                .resume_channel_difference_from(key.0, key.1, row.local_pts)
-                .await?;
+        let mut repairs = plan.repair.iter().map(|key| {
+            observations.iter().find(|row| row.key == *key).expect("planned key")
+        });
+        if let Some(first) = repairs.next() {
+            let (id, kind) = first.key;
+            if let Some(second) = repairs.next() {
+                let transport = self.transport.clone()
+                    .ok_or_else(|| self.network_disconnected_error())?;
+                // Speculate only on the next short, independent read. No detached
+                // task survives foreground cancellation. Apply in cursor order.
+                let request = GetDifferenceRequest {
+                    channel_id: second.key.0,
+                    channel_type: u8::try_from(second.key.1).unwrap_or(1),
+                    last_pts: second.local_pts,
+                    limit: Some(200),
+                };
+                let wait = self.timeout().min(Duration::from_millis(150));
+                let (done, speculative) = tokio::join!(
+                    self.resume_channel_difference_from(id, kind, first.local_pts, None),
+                    Self::rpc_call_typed_detached::<_, GetDifferenceResponse>(
+                        &transport, routes::sync::GET_DIFFERENCE, &request, wait
+                    )
+                );
+                messages_applied += done?;
+                // Any speculative error goes through the normal transport/recovery path.
+                let page = speculative.ok().filter(|page| validate_difference_page(&request, page).is_ok());
+                messages_applied += self.resume_channel_difference_from(
+                    second.key.0, second.key.1, second.local_pts, page,
+                ).await?;
+            } else {
+                messages_applied = self.resume_channel_difference_from(
+                    id, kind, first.local_pts, None,
+                ).await?;
+            }
         }
         let channels_repaired = plan.repair.len();
 
@@ -15264,9 +15297,11 @@ impl PrivchatSdk {
                                 Ok(page) => {
                                     // Shorten only the wait between two cached repairs.
                                     // Preserve page query spacing and yield to the actor
-                                    // select loop after every single-channel difference.
-                                    if cached_bootstrap && page.deferred > 0 && page.channels_repaired == 1 {
-                                        convergence_tick.reset_after(cached_repair_delay(repair_started.elapsed()));
+                                    // select loop after each bounded slice.
+                                    if cached_bootstrap && page.deferred > 0 && page.channels_repaired > 0 {
+                                        convergence_tick.reset_after(cached_repair_delay(
+                                            repair_started.elapsed(), page.channels_repaired,
+                                        ));
                                     }
                                     // unknown 不为零也要出声：那是异常规模指标
                                     if page.stale_found > 0
@@ -22660,12 +22695,29 @@ mod tests {
     use crate::sync_coordinator::{Readiness, SyncRunKind};
 
     #[test]
+    fn bootstrap_pairs_only_independent_short_repairs() {
+        use super::{bootstrap_repair_plan, AntiEntropyObservation};
+        let row = |id, head| AntiEntropyObservation {
+            key: (id, 2), local_pts: 1, server_pts: Some(head),
+        };
+        let short = [row(1, 2), row(2, 3), row(3, 4)];
+        let pair = bootstrap_repair_plan(&short, 2);
+        assert_eq!(pair.repair, vec![(1, 2), (2, 2)]);
+        assert_eq!((pair.consumed, pair.deferred), (2, 1));
+        assert_eq!(bootstrap_repair_plan(&short, 1).consumed, 1);
+        for other in [row(1, 2), row(2, 206)] {
+            assert_eq!(bootstrap_repair_plan(&[row(1, 2), other], 2).consumed, 1);
+        }
+    }
+
+    #[test]
     fn cached_repair_counts_work_time_without_banking_missed_ticks() {
         use super::cached_repair_delay;
-        assert_eq!(cached_repair_delay(Duration::ZERO), Duration::from_millis(4));
-        assert_eq!(cached_repair_delay(Duration::from_micros(1500)), Duration::from_micros(2500));
-        assert_eq!(cached_repair_delay(Duration::from_millis(4)), Duration::ZERO);
-        assert_eq!(cached_repair_delay(Duration::from_secs(1)), Duration::ZERO);
+        assert_eq!(cached_repair_delay(Duration::ZERO, 2), Duration::from_millis(8));
+        assert_eq!(cached_repair_delay(Duration::ZERO, 1), Duration::from_millis(4));
+        assert_eq!(cached_repair_delay(Duration::from_micros(1500), 1), Duration::from_micros(2500));
+        assert_eq!(cached_repair_delay(Duration::from_millis(4), 1), Duration::ZERO);
+        assert_eq!(cached_repair_delay(Duration::from_secs(1), 1), Duration::ZERO);
     }
 
     #[test]
