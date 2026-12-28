@@ -4946,8 +4946,16 @@ impl LocalStore {
         let mut quarantined = 0usize;
 
         let mut drain = |db_path: &Path, command_type: &str| -> Result<()> {
-            if !db_path.exists() {
-                return Ok(());
+            // ensure_user_storage creates these directories even on new accounts.
+            // Opening an empty one would create a legacy database on every shard.
+            match std::fs::read_dir(db_path) {
+                Ok(mut entries) => match entries.next() {
+                    None => return Ok(()),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(Error::Storage(format!("inspect queue: {e}"))),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(Error::Storage(format!("inspect queue: {e}"))),
             }
             let db = Self::open_db(db_path)?;
             let mut done: Vec<Vec<u8>> = Vec::new();
@@ -6493,6 +6501,15 @@ mod tests {
             .expect("get user")
             .expect("user exists");
         assert_eq!(user.avatar, "https://cdn/new.png");
+    }
+
+    #[test]
+    fn fresh_storage_does_not_create_legacy_queue_databases() {
+        let store = test_store();
+        let paths = store.ensure_user_storage("402").unwrap();
+        for path in paths.file_queue_paths.iter().chain([&paths.normal_queue_path]) {
+            assert!(std::fs::read_dir(path).unwrap().next().is_none());
+        }
     }
 
     #[test]
