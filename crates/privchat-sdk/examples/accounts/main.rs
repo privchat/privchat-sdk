@@ -23,6 +23,7 @@ mod phases;
 mod restart_fault;
 mod gate_load;
 mod raft_reconnect;
+mod refresh_host;
 mod types;
 
 use account_manager::MultiAccountManager;

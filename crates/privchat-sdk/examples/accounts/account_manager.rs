@@ -292,6 +292,7 @@ impl MultiAccountManager {
             .await?;
         sdk.run_bootstrap_sync().await?;
 
+        crate::refresh_host::watch(&sdk, &login, key)?;
         let cfg = AccountConfig {
             key: key.to_string(),
             username,

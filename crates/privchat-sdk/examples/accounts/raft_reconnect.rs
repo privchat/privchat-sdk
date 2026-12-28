@@ -80,11 +80,14 @@ pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
     verify().await?;
     publish(dir, "pending", format!("{channel}|{id}|{}", start + 1))?;
     wait(dir, "cut").await?;
+    // Explicit host reauthentication advances the epoch exactly once.
+    // Ordinary transport restoration must keep its original epoch.
+    let expected_epoch = before.session_epoch + u64::from(crate::refresh_host::expiry_test());
     let mut disconnected = false;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let status = sdk.session_status().await?;
-        if status.session_epoch != before.session_epoch
+        if !(before.session_epoch..=expected_epoch).contains(&status.session_epoch)
             || status.account_uid.is_some() && status.account_uid != before.account_uid
             || matches!(
                 status.state,
@@ -97,6 +100,7 @@ pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
             disconnected = true;
         }
         if disconnected
+            && status.session_epoch == expected_epoch
             && status.state == ConnectionState::Authenticated
             && status.account_uid == before.account_uid
         {
@@ -106,6 +110,15 @@ pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
             return Err(Error::other("reauthentication timeout").into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if crate::refresh_host::expiry_test() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for key in ["alice", "bob", "charlie"] {
+                wait(dir, &format!("renewed-{key}")).await?;
+            }
+            Ok::<_, crate::BoxError>(())
+        })
+        .await??;
     }
     publish(dir, "authenticated", String::new())?;
     let t = Instant::now();
