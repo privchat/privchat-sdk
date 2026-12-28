@@ -574,7 +574,7 @@ enum StorageCmd {
         uid: String,
         resp: oneshot::Sender<Result<StoragePaths>>,
     },
-    Shutdown,
+    Shutdown(Option<oneshot::Sender<()>>),
 }
 
 #[derive(Clone)]
@@ -2103,7 +2103,14 @@ impl StorageHandle {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(StorageCmd::Shutdown);
+        let _ = self.tx.send(StorageCmd::Shutdown(None));
+    }
+
+    pub(crate) async fn shutdown_and_wait(&self) {
+        let (done, closed) = oneshot::channel();
+        if self.tx.send(StorageCmd::Shutdown(Some(done))).is_ok() {
+            let _ = closed.await;
+        }
     }
 }
 
@@ -2138,32 +2145,6 @@ fn flush_upsert_batch(
                 let _ = resp.send(Err(Error::Storage(format!("load uid: {e}"))));
             }
         }
-    }
-}
-
-fn dispatch_cmd_inner(store: &LocalStore, cmd: StorageCmd, rx: &mpsc::Receiver<StorageCmd>) {
-    match cmd {
-        StorageCmd::UpsertRemoteMessageWithResult { input, resp } => {
-            // Even deferred upserts go through batch path
-            let mut batch = Vec::with_capacity(32);
-            batch.push((input, resp));
-            while batch.len() < 32 {
-                match rx.try_recv() {
-                    Ok(StorageCmd::UpsertRemoteMessageWithResult { input, resp }) => {
-                        batch.push((input, resp));
-                    }
-                    Ok(other) => {
-                        flush_upsert_batch(store, batch);
-                        dispatch_cmd_inner(store, other, rx);
-                        return;
-                    }
-                    Err(_) => break,
-                }
-            }
-            flush_upsert_batch(store, batch);
-        }
-        // For all other commands, delegate to the existing per-command handler
-        other => handle_single_cmd(store, other),
     }
 }
 
@@ -3026,14 +3007,23 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::GetStoragePathsForUid { uid, resp } => {
             let _ = resp.send(store.ensure_user_storage(&uid));
         }
-        StorageCmd::Shutdown => { /* handled in run_loop */ }
+        StorageCmd::Shutdown(_) => unreachable!("shutdown handled by storage loop"),
     }
 }
 
 fn run_loop(store: LocalStore, rx: mpsc::Receiver<StorageCmd>) {
-    while let Ok(cmd) = rx.recv() {
+    // A non-upsert consumed by batch lookahead must re-enter this loop,
+    // including shutdown. Acknowledge only after releasing database handles.
+    let mut pending = None;
+    while let Some(cmd) = pending.take().or_else(|| rx.recv().ok()) {
         match cmd {
-            StorageCmd::Shutdown => break,
+            StorageCmd::Shutdown(done) => {
+                drop(store);
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+                break;
+            }
             StorageCmd::UpsertRemoteMessageWithResult { input, resp } => {
                 // Batch drain: collect consecutive upsert commands.
                 let mut batch: Vec<(
@@ -3041,7 +3031,6 @@ fn run_loop(store: LocalStore, rx: mpsc::Receiver<StorageCmd>) {
                     oneshot::Sender<Result<UpsertRemoteMessageResult>>,
                 )> = Vec::with_capacity(32);
                 batch.push((input, resp));
-                let mut deferred: Vec<StorageCmd> = Vec::new();
 
                 while batch.len() < 32 {
                     match rx.try_recv() {
@@ -3049,7 +3038,7 @@ fn run_loop(store: LocalStore, rx: mpsc::Receiver<StorageCmd>) {
                             batch.push((input, resp));
                         }
                         Ok(other) => {
-                            deferred.push(other);
+                            pending = Some(other);
                             break;
                         }
                         Err(_) => break,
@@ -3057,12 +3046,42 @@ fn run_loop(store: LocalStore, rx: mpsc::Receiver<StorageCmd>) {
                 }
 
                 flush_upsert_batch(&store, batch);
-
-                for cmd in deferred {
-                    dispatch_cmd_inner(&store, cmd, &rx);
-                }
             }
             other => handle_single_cmd(&store, other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_seen_by_batch_lookahead_releases_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open_at(dir.path().to_owned()).unwrap();
+        store.load_current_uid().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (resp, mut result) = oneshot::channel();
+        tx.send(StorageCmd::UpsertRemoteMessageWithResult {
+            input: UpsertRemoteMessageInput::default(),
+            resp,
+        })
+        .unwrap();
+        let (done, mut closed) = oneshot::channel();
+        tx.send(StorageCmd::Shutdown(Some(done))).unwrap();
+        let (resp, mut late) = oneshot::channel();
+        tx.send(StorageCmd::LoadCurrentUid { resp }).unwrap();
+        drop(tx);
+
+        run_loop(store, rx);
+        assert!(result.try_recv().is_ok());
+        closed.try_recv().expect("shutdown acknowledged");
+        assert!(matches!(
+            late.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        let reopened = LocalStore::open_at(dir.path().to_owned()).unwrap();
+        reopened.load_current_uid().unwrap();
     }
 }

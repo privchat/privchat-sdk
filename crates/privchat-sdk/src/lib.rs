@@ -18479,7 +18479,7 @@ impl PrivchatSdk {
                             }
                         }
 
-                        state.storage.shutdown();
+                        state.storage.shutdown_and_wait().await;
                         emit_sequenced_event(
                             &actor_event_tx,
                             &actor_event_history,
