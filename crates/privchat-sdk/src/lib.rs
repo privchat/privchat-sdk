@@ -2518,6 +2518,23 @@ pub struct ChannelSyncSnapshot {
     pub unread: i32,
 }
 
+/// A local read page is scoped to one storage actor turn and one account.
+pub struct LocalChannelRead {
+    pub id: u64,
+    pub kind: i32,
+    pub state: ChannelSyncSnapshot,
+    pub messages: Vec<StoredMessage>,
+}
+
+fn validate_local_page(keys: &[(u64, i32)], limit: usize) -> Result<()> {
+    if keys.is_empty() || keys.len() > 64 || limit > 40 || keys.len() * limit > 640
+        || keys.iter().any(|&(id, kind)| id == 0 || !(0..=255).contains(&kind))
+    {
+        return Err(Error::InvalidState("invalid local channel read page".into()));
+    }
+    Ok(())
+}
+
 impl ChannelSyncSnapshot {
     pub fn needs_sync(&self) -> bool {
         self.server_pts != Some(self.local_pts)
@@ -3622,6 +3639,11 @@ enum Command {
         channel_type: i32,
         resp: oneshot::Sender<Result<Option<u64>>>,
     },
+    ReadLocalChannels {
+        keys: Vec<(u64, i32)>,
+        limit: usize,
+        resp: oneshot::Sender<Result<Vec<crate::LocalChannelRead>>>,
+    },
     ChannelSyncSnapshot {
         channel_id: u64,
         channel_type: i32,
@@ -4089,6 +4111,23 @@ enum ConvergenceRun {
     Resume(ResumeRunStats),
 }
 
+impl ConvergenceRun {
+    fn fast_bootstrap(&self, network: NetworkHint) -> bool {
+        matches!(self, Self::Bootstrap)
+            && matches!(network, NetworkHint::Wifi | NetworkHint::Ethernet | NetworkHint::Unknown)
+    }
+
+    fn initial_delay_ms(&self, network: NetworkHint) -> i64 {
+        if self.fast_bootstrap(network) { 750 } else { 5_000 }
+    }
+}
+
+// Limit the start rate of successive cached repairs. Time in the network and
+// local store already counts towards the interval. Do not accumulate tick debt.
+fn cached_repair_delay(elapsed: Duration) -> Duration {
+    Duration::from_millis(4).saturating_sub(elapsed)
+}
+
 impl SessionState {
     fn can(self, action: Action) -> std::result::Result<SessionState, Error> {
         match (self, action) {
@@ -4165,7 +4204,7 @@ impl AntiEntropyPage {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AntiEntropyObservation {
+pub(crate) struct AntiEntropyObservation {
     key: (u64, i32),
     local_pts: u64,
     server_pts: Option<u64>,
@@ -4615,11 +4654,7 @@ impl State {
 
     async fn channel_sync_snapshot(&self, id: u64, kind: i32) -> Result<ChannelSyncSnapshot> {
         self.current_uid_required()?;
-        Ok(ChannelSyncSnapshot {
-            local_pts: self.read_pts(Self::resume_channel_pts_key(id, kind)).await?.unwrap_or(0),
-            server_pts: self.read_pts(Self::server_pts_key(id, kind)).await?,
-            unread: self.storage.get_channel_unread_count(id, kind).await?,
-        })
+        self.storage.channel_snapshot(id, kind).await
     }
 
     async fn load_resume_channel_pts(&self, channel_id: u64, channel_type: i32) -> Option<u64> {
@@ -6990,6 +7025,7 @@ impl State {
                 // `ensure_avatar_cached` on demand.
             }
             "group" => {
+                let mut rows = Vec::with_capacity(items.len());
                 for item in items {
                     let payload = item
                         .payload
@@ -7005,49 +7041,48 @@ impl State {
                     if group_id == 0 {
                         continue;
                     }
-                    self.storage
-                        .upsert_group(UpsertGroupInput {
-                            group_id,
-                            name: group_sync.name.clone().or_else(|| {
-                                Self::json_get_string(&payload, &["name", "group_name"])
-                            }),
-                            avatar: group_sync
-                                .avatar
-                                .clone()
-                                .or(group_sync.avatar_url.clone())
-                                .or_else(|| {
-                                    Self::json_get_string(&payload, &["avatar", "avatar_url"])
-                                })
-                                .unwrap_or_default(),
-                            owner_id: group_sync
-                                .owner_id
-                                .or_else(|| Self::json_get_u64(&payload, &["owner_id", "owner"])),
-                            is_dismissed: item.deleted
-                                || Self::json_get_bool(&payload, &["is_dismissed"])
-                                    .unwrap_or(false),
-                            member_count: group_sync
-                                .member_count
-                                .map(|c| c as i64)
-                                .or_else(|| Self::json_get_i64(&payload, &["member_count"])),
-                            created_at: group_sync
-                                .created_at
-                                .or_else(|| Self::json_get_i64(&payload, &["created_at"]))
-                                .unwrap_or(now_ms),
-                            version: item.version as i64,
-                            updated_at: group_sync
-                                .updated_at
-                                .or_else(|| {
-                                    Self::json_get_i64(&payload, &["updated_at", "version"])
-                                })
-                                .unwrap_or(item.version as i64),
-                        })
-                        .await?;
+                    rows.push(UpsertGroupInput {
+                        group_id,
+                        name: group_sync.name.clone().or_else(|| {
+                            Self::json_get_string(&payload, &["name", "group_name"])
+                        }),
+                        avatar: group_sync
+                            .avatar
+                            .clone()
+                            .or(group_sync.avatar_url.clone())
+                            .or_else(|| {
+                                Self::json_get_string(&payload, &["avatar", "avatar_url"])
+                            })
+                            .unwrap_or_default(),
+                        owner_id: group_sync
+                            .owner_id
+                            .or_else(|| Self::json_get_u64(&payload, &["owner_id", "owner"])),
+                        is_dismissed: item.deleted
+                            || Self::json_get_bool(&payload, &["is_dismissed"])
+                                .unwrap_or(false),
+                        member_count: group_sync
+                            .member_count
+                            .map(|c| c as i64)
+                            .or_else(|| Self::json_get_i64(&payload, &["member_count"])),
+                        created_at: group_sync
+                            .created_at
+                            .or_else(|| Self::json_get_i64(&payload, &["created_at"]))
+                            .unwrap_or(now_ms),
+                        version: item.version as i64,
+                        updated_at: group_sync
+                            .updated_at
+                            .or_else(|| {
+                                Self::json_get_i64(&payload, &["updated_at", "version"])
+                            })
+                            .unwrap_or(item.version as i64),
+                    });
                     emitted.push(SdkEvent::SyncEntityChanged {
                         entity_type: "group".to_string(),
                         entity_id: item.entity_id.clone(),
                         deleted: item.deleted,
                     });
                 }
+                self.storage.upsert_group_batch(rows).await?;
             }
             "group_member" => {
                 use local_store::{MemberChange, MEMBER_BATCH_LIMIT};
@@ -7106,6 +7141,8 @@ impl State {
                 }
             }
             "channel" => {
+                let mut seen = std::collections::HashSet::new();
+                let mut rows = Vec::with_capacity(items.len());
                 for item in items {
                     let payload = item
                         .payload
@@ -7135,6 +7172,12 @@ impl State {
                         );
                         continue;
                     };
+                    // Repeated IDs must merge against the preceding update in this page.
+                    if !seen.insert(channel_id) {
+                        self.storage.upsert_channel_batch(std::mem::take(&mut rows)).await?;
+                        seen.clear();
+                        seen.insert(channel_id);
+                    }
                     let existing = self.storage.get_channel_by_id(channel_id).await?;
                     let (last_msg_timestamp, last_msg_content, last_local_message_id) =
                         Self::resolve_channel_last_message_fields(
@@ -7169,44 +7212,43 @@ impl State {
                     let mute = channel_sync
                         .mute
                         .unwrap_or_else(|| existing.as_ref().map(|c| c.mute).unwrap_or(0));
-                    self.storage
-                        .upsert_channel(UpsertChannelInput {
-                            channel_id,
-                            channel_type,
-                            channel_name: channel_sync
-                                .channel_name
-                                .clone()
-                                .or(channel_sync.name.clone())
-                                .or_else(|| {
-                                    Self::json_get_string(&payload, &["channel_name", "name"])
-                                })
-                                .unwrap_or_default(),
-                            channel_remark: Self::json_get_string(&payload, &["channel_remark"])
-                                .unwrap_or_default(),
-                            avatar: channel_sync
-                                .avatar
-                                .clone()
-                                .or_else(|| Self::json_get_string(&payload, &["avatar"]))
-                                .unwrap_or_default(),
-                            unread_count,
-                            top,
-                            mute,
-                            last_msg_timestamp,
-                            last_local_message_id,
-                            last_msg_content,
-                            version: item.version as i64,
-                            // DM 对端：服务端仅私聊下发；None 时 upsert SQL 用 COALESCE 保留旧值
-                            peer_user_id: channel_sync
-                                .peer_user_id
-                                .or_else(|| Self::json_get_u64(&payload, &["peer_user_id"])),
-                        })
-                        .await?;
+                    rows.push(UpsertChannelInput {
+                        channel_id,
+                        channel_type,
+                        channel_name: channel_sync
+                            .channel_name
+                            .clone()
+                            .or(channel_sync.name.clone())
+                            .or_else(|| {
+                                Self::json_get_string(&payload, &["channel_name", "name"])
+                            })
+                            .unwrap_or_default(),
+                        channel_remark: Self::json_get_string(&payload, &["channel_remark"])
+                            .unwrap_or_default(),
+                        avatar: channel_sync
+                            .avatar
+                            .clone()
+                            .or_else(|| Self::json_get_string(&payload, &["avatar"]))
+                            .unwrap_or_default(),
+                        unread_count,
+                        top,
+                        mute,
+                        last_msg_timestamp,
+                        last_local_message_id,
+                        last_msg_content,
+                        version: item.version as i64,
+                        // DM 对端：服务端仅私聊下发；None 时 upsert SQL 用 COALESCE 保留旧值
+                        peer_user_id: channel_sync
+                            .peer_user_id
+                            .or_else(|| Self::json_get_u64(&payload, &["peer_user_id"])),
+                    });
                     emitted.push(SdkEvent::SyncEntityChanged {
                         entity_type: "channel".to_string(),
                         entity_id: item.entity_id.clone(),
                         deleted: item.deleted,
                     });
                 }
+                self.storage.upsert_channel_batch(rows).await?;
             }
             "channel_member" => {
                 for item in items {
@@ -7965,6 +8007,8 @@ impl State {
                     .as_ref()
                     .and_then(|uid| uid.parse::<u64>().ok())
                     .unwrap_or(0);
+                let mut read_page = Vec::new();
+                let trace = inbound_logs_enabled();
                 for item in items {
                     let payload = item
                         .payload
@@ -7989,7 +8033,12 @@ impl State {
                         .unwrap_or(1);
                     let reader_id = read_cursor.reader_id.unwrap_or(current_uid);
                     let read_pts = read_cursor.last_read_pts.unwrap_or(0);
-                    if reader_id == current_uid && read_pts > 0 {
+                    if reader_id == current_uid && read_pts > 0 && !trace {
+                        read_page.push((channel_id, channel_type, read_pts));
+                        if read_page.len() == 200 {
+                            self.storage.project_read_page(std::mem::take(&mut read_page)).await?;
+                        }
+                    } else if reader_id == current_uid && read_pts > 0 {
                         let unread_before = self
                             .storage
                             .get_channel_unread_count(channel_id, channel_type)
@@ -8014,6 +8063,7 @@ impl State {
                             );
                         }
                     } else if read_pts > 0 {
+                        self.storage.project_read_page(std::mem::take(&mut read_page)).await?;
                         self.storage.save_peer_read_pts(channel_id, channel_type, read_pts).await?;
                         emitted.push(SdkEvent::PeerReadPtsAdvanced {
                             channel_id,
@@ -8043,6 +8093,7 @@ impl State {
                         deleted: item.deleted,
                     });
                 }
+                self.storage.project_read_page(read_page).await?;
             }
             _ => {}
         }
@@ -10245,12 +10296,17 @@ impl State {
         channel_id: u64,
         channel_type: i32,
     ) -> Result<usize> {
+        let local_pts = self.load_resume_channel_pts(channel_id, channel_type).await.unwrap_or(0);
+        self.resume_channel_difference_from(channel_id, channel_type, local_pts).await
+    }
+
+    async fn resume_channel_difference_from(
+        &mut self,
+        channel_id: u64,
+        channel_type: i32,
+        mut last_pts: u64,
+    ) -> Result<usize> {
         let scope = Some(format!("{channel_type}:{channel_id}"));
-        // A pushed message is not proof that earlier timeline events were applied.
-        let mut last_pts = self
-            .load_resume_channel_pts(channel_id, channel_type)
-            .await
-            .unwrap_or(0);
         let mut total_applied = 0usize;
         let mut pages = 0usize;
         loop {
@@ -10338,6 +10394,11 @@ impl State {
         channel_id: u64,
         channel_type: i32,
     ) -> Result<()> {
+        // Skip presentation joins only when the persisted zero is already
+        // proven by the read cursor. Never infer a contiguous PTS from it.
+        if self.storage.covered_zero(channel_id, channel_type).await? {
+            return Ok(());
+        }
         let Some(channel) = self.storage.get_channel_by_id(channel_id).await? else {
             return Ok(());
         };
@@ -10408,7 +10469,13 @@ impl State {
         // This runs inline on the SDK actor. Keep each slice small enough that
         // a channel/message command arriving just after the tick is not trapped
         // behind a large scan. Throughput comes from repeated ticks, not a burst.
-        const PAGE_SIZE: usize = 25;
+        let page_size = if self.convergence_run.as_ref()
+            .is_some_and(|scan| scan.run.fast_bootstrap(self.network_hint))
+        {
+            64
+        } else {
+            25
+        };
         const WIFI_DIFFERENCE_BUDGET: usize = 1;
         const CELLULAR_DIFFERENCE_BUDGET: usize = 1;
 
@@ -10427,7 +10494,7 @@ impl State {
         let mut channels = match &cached {
             Some(page) => page.iter().map(|row| row.key).collect(),
             None => self.storage
-                .list_channel_identifiers_after(after_channel_id, after_channel_type, PAGE_SIZE)
+                .list_channel_identifiers_after(after_channel_id, after_channel_type, page_size)
                 .await?,
         };
         if channels.is_empty() && after_channel_id != 0 && self.convergence_run.is_none() {
@@ -10436,7 +10503,7 @@ impl State {
             self.save_anti_entropy_cursor(0, -1).await?;
             channels = self
                 .storage
-                .list_channel_identifiers_after(0, -1, PAGE_SIZE)
+                .list_channel_identifiers_after(0, -1, page_size)
                 .await?;
         }
         if channels.is_empty() {
@@ -10457,24 +10524,7 @@ impl State {
         } else {
             WIFI_DIFFERENCE_BUDGET
         };
-        let mut observations = if let Some(mut page) = cached {
-            // Revalidate only through the first deferred row. Foreground reads
-            // or pushes may have closed gaps while this page was waiting.
-            let mut stale = 0;
-            for row in &mut page {
-                let (id, kind) = row.key;
-                row.local_pts = self.load_resume_channel_pts(id, kind).await.unwrap_or(0);
-                if let Some(head) = row.server_pts {
-                    let latest = self.read_pts(Self::server_pts_key(id, kind)).await?;
-                    row.server_pts = Some(head.max(latest.unwrap_or(0)));
-                    if row.server_pts > Some(row.local_pts) {
-                        stale += 1;
-                        if stale > budget {
-                            break;
-                        }
-                    }
-                }
-            }
+        let page = if let Some(page) = cached {
             page
         } else {
             let remote = self.batch_get_channel_pts(channels.clone()).await?;
@@ -10483,26 +10533,22 @@ impl State {
                 .into_iter()
                 .map(|row| ((row.channel_id, i32::from(row.channel_type)), row.current_pts))
                 .collect();
-            let mut page = Vec::with_capacity(channels.len());
-            for &(id, kind) in &channels {
-                let local_pts = self.load_resume_channel_pts(id, kind).await.unwrap_or(0);
-                let server_pts = remote_pts.get(&(id, kind)).copied();
-                if let Some(head) = server_pts {
-                    self.observe_server_pts(id, kind, head).await?;
-                }
-                page.push(AntiEntropyObservation {
-                    key: (id, kind),
-                    local_pts,
-                    server_pts,
-                });
-            }
-            page
+            channels.iter().map(|&key| AntiEntropyObservation {
+                key,
+                local_pts: 0,
+                server_pts: remote_pts.get(&key).copied(),
+            }).collect()
         };
+        let mut observations = self.storage.observe_page(page, from_cache, budget).await?;
         let plan = plan_anti_entropy_page(&observations, budget);
         let mut messages_applied = 0usize;
-        for (channel_id, channel_type) in plan.repair.iter().copied() {
+        for key in plan.repair.iter().copied() {
+            // This actor refreshed each selected cursor in this very slice,
+            // including on cached pages. Never use the remote head as a cursor.
+            let row = observations.iter().find(|row| row.key == key)
+                .expect("repair keys are selected from this page");
             messages_applied += self
-                .resume_channel_difference(channel_id, channel_type)
+                .resume_channel_difference_from(key.0, key.1, row.local_pts)
                 .await?;
         }
         let channels_repaired = plan.repair.len();
@@ -10512,7 +10558,7 @@ impl State {
                 self.save_anti_entropy_cursor(channel_id, channel_type)
                     .await?;
             }
-        } else if !from_cache && channels.len() < PAGE_SIZE {
+        } else if !from_cache && channels.len() < page_size {
             // 已消费末页，当前周期完整结束。
             cycle_completed = true;
             self.save_anti_entropy_cursor(0, -1).await?;
@@ -10702,14 +10748,14 @@ impl State {
     }
 
     fn schedule_channel_convergence(&mut self, run: ConvergenceRun, now_ms: i64) {
-        const CONVERGENCE_START_GRACE_MS: i64 = 5_000;
+        let grace_ms = run.initial_delay_ms(self.network_hint);
         self.convergence_run = Some(ConvergenceScan {
             run,
             pending: Vec::new(),
             cursor: (0, -1),
         });
         self.sync_coordinator
-            .schedule_convergence(now_ms, CONVERGENCE_START_GRACE_MS);
+            .schedule_convergence(now_ms, grace_ms);
     }
 
     async fn full_rebuild_required(&self) -> bool {
@@ -15145,12 +15191,9 @@ impl PrivchatSdk {
                     _ = convergence_tick.tick(), if state.convergence_run.is_some()
                         && state.session_state == SessionState::Authenticated => {
                         let _span = work_history.as_mut().map(|h| h.start(Work::Repair));
-                        if state.network_hint == NetworkHint::Cellular {
-                            convergence_tick.reset_after(Duration::from_millis(300));
-                        } else if state.convergence_run.as_ref().is_some_and(|scan| scan.pending.is_empty()) {
-                            // Rate-limit new PTS queries. Drain cached work in shorter, interruptible slices.
-                            convergence_tick.reset_after(Duration::from_millis(100));
-                        }
+                        let cached_bootstrap = state.convergence_run.as_ref().is_some_and(|scan| {
+                            !scan.pending.is_empty() && scan.run.fast_bootstrap(state.network_hint)
+                        });
                         // Phase 3 后台收敛：一次一小批 stale 频道（run_anti_entropy_once
                         // 内部用 batch_get_channel_pts 批量比对 + WiFi/蜂窝预算）。
                         // 失败只退避重试，**不动 readiness** —— 用户此刻能正常收发。
@@ -15163,6 +15206,14 @@ impl PrivchatSdk {
                         {
                             continue;
                         }
+                        // Charge the page interval only when a foreground command
+                        // hasn't already won this tick.
+                        if state.network_hint == NetworkHint::Cellular {
+                            convergence_tick.reset_after(Duration::from_millis(300));
+                        } else if state.convergence_run.as_ref().is_some_and(|scan| scan.pending.is_empty()) {
+                            // Rate-limit new PTS queries. Drain cached work in shorter, interruptible slices.
+                            convergence_tick.reset_after(Duration::from_millis(100));
+                        }
                         if state.session_state == SessionState::Authenticated
                             && state.convergence_run.is_some()
                             && state.sync_coordinator.convergence_retry_ready(
@@ -15174,6 +15225,7 @@ impl PrivchatSdk {
                             // return to the command loop instead of making the UI wait for the
                             // background network timeout. `notify_one` retains a permit across
                             // the check/start race above.
+                            let repair_started = Instant::now();
                             let convergence = run_preemptible_background(
                                 &foreground_wakeup_actor,
                                 state.run_anti_entropy_once(),
@@ -15210,6 +15262,12 @@ impl PrivchatSdk {
                                     }
                                 }
                                 Ok(page) => {
+                                    // Shorten only the wait between two cached repairs.
+                                    // Preserve page query spacing and yield to the actor
+                                    // select loop after every single-channel difference.
+                                    if cached_bootstrap && page.deferred > 0 && page.channels_repaired == 1 {
+                                        convergence_tick.reset_after(cached_repair_delay(repair_started.elapsed()));
+                                    }
                                     // unknown 不为零也要出声：那是异常规模指标
                                     if page.stale_found > 0
                                         || page.deferred > 0
@@ -17650,6 +17708,13 @@ impl PrivchatSdk {
                                     .get_peer_read_pts(channel_id, channel_type)
                                     .await
                             }
+                            Err(e) => Err(e),
+                        };
+                        let _ = resp.send(result);
+                    }
+                    Command::ReadLocalChannels { keys, limit, resp } => {
+                        let result = match state.current_uid_required() {
+                            Ok(_) => state.storage.read_local_channels(keys, limit).await,
                             Err(e) => Err(e),
                         };
                         let _ = resp.send(result);
@@ -20781,6 +20846,18 @@ impl PrivchatSdk {
     }
 
     /// No network I/O. Read all three fields in one actor turn to avoid mixing accounts.
+    /// Ordered, bounded local rows. A zero limit skips the message tables.
+    pub async fn read_local_channels(
+        &self, keys: Vec<(u64, i32)>, limit: usize,
+    ) -> Result<Vec<LocalChannelRead>> {
+        self.ensure_running()?;
+        validate_local_page(&keys, limit)?;
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(Command::ReadLocalChannels { keys, limit, resp })
+            .await.map_err(|_| self.actor_channel_error())?;
+        rx.await.map_err(|_| self.actor_channel_error())?
+    }
+
     pub async fn channel_sync_snapshot(&self, channel_id: u64, channel_type: i32) -> Result<ChannelSyncSnapshot> {
         self.ensure_running()?;
         let (resp, rx) = oneshot::channel();
@@ -22582,6 +22659,28 @@ mod tests {
     };
     use crate::sync_coordinator::{Readiness, SyncRunKind};
 
+    #[test]
+    fn cached_repair_counts_work_time_without_banking_missed_ticks() {
+        use super::cached_repair_delay;
+        assert_eq!(cached_repair_delay(Duration::ZERO), Duration::from_millis(4));
+        assert_eq!(cached_repair_delay(Duration::from_micros(1500)), Duration::from_micros(2500));
+        assert_eq!(cached_repair_delay(Duration::from_millis(4)), Duration::ZERO);
+        assert_eq!(cached_repair_delay(Duration::from_secs(1)), Duration::ZERO);
+    }
+
+    #[test]
+    fn faster_bootstrap_keeps_resume_and_metered_backoff() {
+        use super::{ConvergenceRun, NetworkHint::*};
+        for network in [Wifi, Ethernet, Unknown, Offline, Cellular] {
+            let fast = matches!(network, Wifi | Ethernet | Unknown);
+            assert_eq!(ConvergenceRun::Bootstrap.fast_bootstrap(network), fast);
+            assert_eq!(ConvergenceRun::Bootstrap.initial_delay_ms(network), if fast { 750 } else { 5000 });
+            let resume = ConvergenceRun::Resume(Default::default());
+            assert!(!resume.fast_bootstrap(network));
+            assert_eq!(resume.initial_delay_ms(network), 5000);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn bootstrap_pts_repair_is_deferred_and_scoped_to_the_owner() {
         let (mut state, _dir) = new_seeded_state("bootstrap-pts").await;
@@ -22592,8 +22691,8 @@ mod tests {
         state.schedule_channel_convergence(super::ConvergenceRun::Bootstrap, 100);
         state.sync_coordinator.complete(SyncRunKind::Bootstrap, 101);
         assert_eq!(state.sync_coordinator.snapshot().readiness, Readiness::Ready);
-        assert!(!state.sync_coordinator.convergence_retry_ready(5099));
-        assert!(state.sync_coordinator.convergence_retry_ready(5100));
+        assert!(!state.sync_coordinator.convergence_retry_ready(849));
+        assert!(state.sync_coordinator.convergence_retry_ready(850));
         assert!(state.reset_if_owner_changed("20002", 5101));
         assert!(state.convergence_run.is_none());
     }
@@ -22653,10 +22752,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn phase_three_scans_a_thousand_channels_from_the_head_on_each_run() {
+    async fn phase_three_scans_1025_channels_from_the_head_on_each_run() {
         let (mut state, _dir) = new_seeded_state("phase-three-pages").await;
         state.save_anti_entropy_cursor(875, 2).await.unwrap();
-        for channel_id in 1..=1000 {
+        for channel_id in 1..=1025 {
             state
                 .storage
                 .upsert_channel(super::UpsertChannelInput {
@@ -22700,7 +22799,7 @@ mod tests {
                         key,
                         local_pts: 1,
                         server_pts: match key.0 {
-                            1 | 2 | 25 | 26 | 1000 => Some(2),
+                            1 | 2 | 25 | 26 | 1000 | 1025 => Some(2),
                             27 => None,
                             _ => Some(1),
                         },
@@ -22712,8 +22811,8 @@ mod tests {
                 let (id, kind) = plan.last_consumed.unwrap();
                 state.save_anti_entropy_cursor(id, kind).await.unwrap();
             }
-            assert_eq!(visited, 1000);
-            assert_eq!(repaired, [(1, 1), (2, 2), (25, 1), (26, 2), (1000, 2)]);
+            assert_eq!(visited, 1025);
+            assert_eq!(repaired, [(1, 1), (2, 2), (25, 1), (26, 2), (1000, 2), (1025, 1)]);
             state.convergence_run = None;
             assert_eq!(state.load_anti_entropy_cursor().await, (875, 2));
         }
@@ -23731,6 +23830,66 @@ mod tests {
         // RPC rather than advancing its cursor from the untrusted target version.
         assert!(state.apply_entity_invalidation_push(&push("1:20")).await.is_err());
         assert!(state.load_resume_channel_pts(20, 1).await.is_none());
+        state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_local_page_preserves_order_unknown_heads_and_duplicate_keys() {
+        let (state, dir) = new_seeded_state("bounded-local-page").await;
+        for (n, limit) in [(0, 0), (65, 0), (1, 41), (17, 40)] {
+            assert!(state.storage.read_local_channels(vec![(1, 1); n], limit).await.is_err());
+        }
+        assert!(crate::validate_local_page(&[(0, 1)], 1).is_err());
+        assert!(crate::validate_local_page(&[(1, -1)], 1).is_err());
+        let keys = vec![(9, 2), (3, 1), (9, 2)];
+        state.storage.observe_page(vec![AntiEntropyObservation {
+            key: (9, 2), local_pts: 0, server_pts: Some(11),
+        }], false, 1).await.unwrap();
+        for limit in [0, 40] {
+            let page = state.storage.read_local_channels(keys.clone(), limit).await.unwrap();
+            assert_eq!(page.len(), keys.len());
+            for (row, &(id, kind)) in page.iter().zip(&keys) {
+                assert_eq!((row.id, row.kind), (id, kind));
+                assert_eq!(row.state, state.channel_sync_snapshot(id, kind).await.unwrap());
+                assert_eq!(row.state.server_pts, (id == 9).then_some(11));
+                assert!(row.messages.is_empty());
+            }
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pts_page_rechecks_cached_prefix_without_overwriting_newer_heads() {
+        let (state, dir) = new_seeded_state("batch-pts").await;
+        let page = (1..=64).map(|id| AntiEntropyObservation {
+            key: (id, 2), local_pts: 42, server_pts: (id != 2).then_some(7),
+        }).collect();
+        let fresh = state.storage.observe_page(page, false, 1).await.unwrap();
+        assert!(fresh.iter().all(|r| r.local_pts == 0));
+        assert_eq!(state.channel_sync_snapshot(2, 2).await.unwrap().server_pts, None);
+        assert_eq!(state.channel_sync_snapshot(64, 2).await.unwrap().server_pts, Some(7));
+        state.save_resume_channel_pts(1, 2, 7).await.unwrap();
+        state.observe_server_pts(3, 2, 11).await.unwrap();
+        let cached = state.storage.observe_page(fresh, true, 1).await.unwrap();
+        assert_eq!(cached[0].local_pts, 7);
+        assert_eq!(cached[2].server_pts, Some(11));
+        assert_eq!(plan_anti_entropy_page(&cached, 1).repair, [(3, 2)]);
+        assert_eq!(state.channel_sync_snapshot(3, 2).await.unwrap().server_pts, Some(11));
+        state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_cursor_aborts_the_entire_observation_batch() {
+        let (state, dir) = new_seeded_state("batch-invalid").await;
+        state.storage.kv_put(super::State::resume_channel_pts_key(2, 2), b"invalid".to_vec()).await.unwrap();
+        let page = (1..=2).map(|id| AntiEntropyObservation {
+            key: (id, 2), local_pts: 0, server_pts: Some(9),
+        }).collect();
+        assert!(state.storage.observe_page(page, false, 1).await.is_err());
+        assert_eq!(state.channel_sync_snapshot(1, 2).await.unwrap().server_pts, None);
         state.storage.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

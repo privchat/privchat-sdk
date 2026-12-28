@@ -2411,7 +2411,7 @@ impl LocalStore {
     ) -> Result<Vec<StoredMessage>> {
         let conn = self.conn_for_user(uid)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT
                     m.id, m.server_message_id, m.channel_id, m.channel_type, m.from_uid, m.type,
                     m.content, m.status, m.created_at, m.updated_at, m.extra, m.local_message_id,
@@ -2706,9 +2706,23 @@ impl LocalStore {
     }
 
     pub fn upsert_channel(&self, uid: &str, input: &UpsertChannelInput) -> Result<()> {
-        let conn = self.conn_for_user(uid)?;
+        self.upsert_channel_batch(uid, std::slice::from_ref(input))
+    }
+
+    pub fn upsert_channel_batch(&self, uid: &str, rows: &[UpsertChannelInput]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn_for_user(uid)?;
+        let tx = conn.transaction()
+            .map_err(|e| Error::Storage(format!("begin channel batch: {e}")))?;
+        Self::write_channel_rows(&tx, rows)?;
+        tx.commit().map_err(|e| Error::Storage(format!("commit channel batch: {e}")))
+    }
+
+    fn write_channel_rows(conn: &Connection, rows: &[UpsertChannelInput]) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        conn.execute(
+        let mut statement = conn.prepare_cached(
             "INSERT INTO channel (
                 channel_id, channel_type, channel_name, channel_remark, avatar,
                 unread_count, top, mute, last_msg_timestamp, last_local_message_id,
@@ -2738,25 +2752,26 @@ impl LocalStore {
                     THEN 0
                     ELSE channel.is_deleted
                 END
-             WHERE excluded.version >= channel.version",
-            params![
-                input.channel_id as i64,
-                input.channel_type,
-                input.channel_name,
-                input.channel_remark,
-                input.avatar,
-                input.unread_count,
-                input.top,
-                input.mute,
-                input.last_msg_timestamp,
-                input.last_local_message_id as i64,
-                input.last_msg_content,
-                input.version,
-                now_ms,
-                input.peer_user_id.map(|v| v as i64)
-            ],
-        )
-        .map_err(|e| Error::Storage(format!("upsert channel: {e}")))?;
+             WHERE excluded.version >= channel.version"
+        ).map_err(|e| Error::Storage(format!("prepare channel upsert: {e}")))?;
+        for input in rows {
+            statement.execute(params![
+                    input.channel_id as i64,
+                    input.channel_type,
+                    input.channel_name,
+                    input.channel_remark,
+                    input.avatar,
+                    input.unread_count,
+                    input.top,
+                    input.mute,
+                    input.last_msg_timestamp,
+                    input.last_local_message_id as i64,
+                    input.last_msg_content,
+                    input.version,
+                    now_ms,
+                    input.peer_user_id.map(|v| v as i64)
+            ]).map_err(|e| Error::Storage(format!("upsert channel: {e}")))?;
+        }
         Ok(())
     }
 
@@ -3176,11 +3191,11 @@ impl LocalStore {
     ) -> Result<Vec<(u64, i32)>> {
         let conn = self.conn_for_user(uid)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT channel_id, channel_type
                  FROM channel
                  WHERE COALESCE(is_deleted, 0) = 0
-                   AND (channel_id > ?1 OR (channel_id = ?1 AND channel_type > ?2))
+                   AND (channel_id, channel_type) > (?1, ?2)
                  ORDER BY channel_id ASC, channel_type ASC
                  LIMIT ?3",
             )
@@ -4162,8 +4177,22 @@ impl LocalStore {
     }
 
     pub fn upsert_group(&self, uid: &str, input: &UpsertGroupInput) -> Result<()> {
-        let conn = self.conn_for_user(uid)?;
-        conn.execute(
+        self.upsert_group_batch(uid, std::slice::from_ref(input))
+    }
+
+    pub fn upsert_group_batch(&self, uid: &str, rows: &[UpsertGroupInput]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn_for_user(uid)?;
+        let tx = conn.transaction()
+            .map_err(|e| Error::Storage(format!("begin group batch: {e}")))?;
+        Self::write_group_rows(&tx, rows)?;
+        tx.commit().map_err(|e| Error::Storage(format!("commit group batch: {e}")))
+    }
+
+    fn write_group_rows(conn: &Connection, rows: &[UpsertGroupInput]) -> Result<()> {
+        let mut statement = conn.prepare_cached(
             "INSERT INTO \"group\" (group_id, name, avatar, owner_id, is_dismissed, created_at, version, updated_at, member_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9, 0))
              ON CONFLICT(group_id) DO UPDATE SET
@@ -4176,20 +4205,21 @@ impl LocalStore {
                 updated_at=excluded.updated_at,
                 -- member_count 为 None（?9 = NULL）时保留旧值，不被 0 冲掉
                 member_count=COALESCE(?9, \"group\".member_count)
-             WHERE excluded.version >= \"group\".version",
-            params![
-                input.group_id as i64,
-                input.name,
-                input.avatar,
-                input.owner_id.map(|v| v as i64),
-                if input.is_dismissed { 1 } else { 0 },
-                input.created_at,
-                input.version,
-                input.updated_at,
-                input.member_count
-            ],
-        )
-        .map_err(|e| Error::Storage(format!("upsert group: {e}")))?;
+             WHERE excluded.version >= \"group\".version"
+        ).map_err(|e| Error::Storage(format!("prepare group upsert: {e}")))?;
+        for input in rows {
+            statement.execute(params![
+                    input.group_id as i64,
+                    input.name,
+                    input.avatar,
+                    input.owner_id.map(|v| v as i64),
+                    if input.is_dismissed { 1 } else { 0 },
+                    input.created_at,
+                    input.version,
+                    input.updated_at,
+                    input.member_count
+            ]).map_err(|e| Error::Storage(format!("upsert group: {e}")))?;
+        }
         Ok(())
     }
 
@@ -5684,18 +5714,34 @@ impl LocalStore {
         channel_type: i32,
         last_read_pts: u64,
     ) -> Result<()> {
+        self.project_read_page(uid, &[(channel_id, channel_type, last_read_pts)])
+    }
+
+    pub(crate) fn project_read_page(&self, uid: &str, rows: &[(u64, i32, u64)]) -> Result<()> {
         let mut conn = self.conn_for_user(uid)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let uid_num = uid.parse::<u64>().unwrap_or(0);
         let tx = conn
             .transaction()
             .map_err(|e| Error::Storage(format!("project channel cursor begin tx: {e}")))?;
-        let existing_keep_pts: u64 = tx
-            .query_row(
-                "SELECT keep_pts
+        for &(channel_id, channel_type, last_read_pts) in rows {
+            Self::apply_read_cursor(&tx, uid_num, now_ms, channel_id, channel_type, last_read_pts)?;
+        }
+        tx.commit()
+            .map_err(|e| Error::Storage(format!("project channel cursor commit tx: {e}")))?;
+        Ok(())
+    }
+
+    fn apply_read_cursor(
+        tx: &rusqlite::Transaction<'_>, uid_num: u64, now_ms: i64,
+        channel_id: u64, channel_type: i32, last_read_pts: u64,
+    ) -> Result<()> {
+        let existing_keep_pts: u64 = tx.prepare_cached("SELECT keep_pts
                  FROM channel_extra
                  WHERE channel_id = ?1 AND channel_type = ?2
-                 LIMIT 1",
+                 LIMIT 1")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .query_row(
                 params![channel_id as i64, channel_type],
                 |r| Ok(r.get::<_, i64>(0)? as u64),
             )
@@ -5705,20 +5751,19 @@ impl LocalStore {
         let effective_read_pts = existing_keep_pts.max(last_read_pts);
 
         if effective_read_pts == existing_keep_pts {
-            tx.commit()
-                .map_err(|e| Error::Storage(format!("project channel cursor commit tx: {e}")))?;
             return Ok(());
         }
 
-        tx.execute(
-            "INSERT INTO channel_extra (
+        tx.prepare_cached("INSERT INTO channel_extra (
                 channel_id, channel_type, browse_to, keep_pts, keep_offset_y,
                 draft, draft_updated_at, version
             ) VALUES (?1, ?2, ?3, ?3, 0, '', 0, ?4)
             ON CONFLICT(channel_id, channel_type) DO UPDATE SET
                 browse_to = MAX(channel_extra.browse_to, excluded.browse_to),
                 keep_pts = MAX(channel_extra.keep_pts, excluded.keep_pts),
-                version = excluded.version",
+                version = excluded.version")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .execute(
             params![
                 channel_id as i64,
                 channel_type,
@@ -5728,8 +5773,7 @@ impl LocalStore {
         )
         .map_err(|e| Error::Storage(format!("project channel cursor upsert channel_extra: {e}")))?;
 
-        tx.execute(
-            "INSERT INTO message_extra (
+        tx.prepare_cached("INSERT INTO message_extra (
                 message_id, channel_id, channel_type, readed, readed_count, unread_count, extra_version
             )
             SELECT
@@ -5752,7 +5796,9 @@ impl LocalStore {
                     ELSE message_extra.readed_count
                 END,
                 unread_count = 0,
-                extra_version = excluded.extra_version",
+                extra_version = excluded.extra_version")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .execute(
             params![
                 channel_id as i64,
                 channel_type,
@@ -5763,15 +5809,15 @@ impl LocalStore {
         )
         .map_err(|e| Error::Storage(format!("project channel cursor upsert message_extra: {e}")))?;
 
-        let newly_read_unread_count: i64 = tx
-            .query_row(
-                "SELECT COUNT(1)
+        let newly_read_unread_count: i64 = tx.prepare_cached("SELECT COUNT(1)
                  FROM message m
                  WHERE m.channel_id = ?1
                    AND m.channel_type = ?2
                    AND m.from_uid != ?3
                    AND COALESCE(m.pts, 0) > ?4
-                   AND COALESCE(m.pts, 0) <= ?5",
+                   AND COALESCE(m.pts, 0) <= ?5")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .query_row(
                 params![
                     channel_id as i64,
                     channel_type,
@@ -5787,12 +5833,12 @@ impl LocalStore {
                 ))
             })?;
 
-        let existing_unread: Option<i64> = tx
-            .query_row(
-                "SELECT unread_count
+        let existing_unread: Option<i64> = tx.prepare_cached("SELECT unread_count
                  FROM channel
                  WHERE channel_id = ?1
-                 LIMIT 1",
+                 LIMIT 1")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .query_row(
                 params![channel_id as i64],
                 |r| r.get::<_, i64>(0),
             )
@@ -5810,17 +5856,16 @@ impl LocalStore {
         // upsert_channel 会带上服务端的 unread baseline，不丢状态。
         if let Some(current) = existing_unread {
             let unread_total = std::cmp::max(0, current.saturating_sub(newly_read_unread_count));
-            tx.execute(
-                "UPDATE channel
+            tx.prepare_cached("UPDATE channel
                     SET unread_count = ?2,
                         updated_at = ?3
-                  WHERE channel_id = ?1",
+                  WHERE channel_id = ?1")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .execute(
                 params![channel_id as i64, unread_total as i32, now_ms],
             )
             .map_err(|e| Error::Storage(format!("project channel cursor update channel: {e}")))?;
         }
-        tx.commit()
-            .map_err(|e| Error::Storage(format!("project channel cursor commit tx: {e}")))?;
         Ok(())
     }
 
@@ -5832,8 +5877,9 @@ impl LocalStore {
     ) -> Result<i32> {
         let conn = self.conn_for_user(uid)?;
         let from_channel = conn
+            .prepare_cached("SELECT unread_count FROM channel WHERE channel_id = ?1 LIMIT 1")
+            .map_err(|e| Error::Storage(format!("prepare channel unread_count: {e}")))?
             .query_row(
-                "SELECT unread_count FROM channel WHERE channel_id = ?1 LIMIT 1",
                 params![channel_id as i64],
                 |r| r.get::<_, i32>(0),
             )
@@ -6006,6 +6052,91 @@ impl LocalStore {
         hasher.update(uid.as_bytes());
         let result = hasher.finalize();
         hex::encode(result)
+    }
+
+    fn read_channel_pts(tree: &sled::Tree, key: &str) -> Result<Option<u64>> {
+        let Some(bytes) = tree.get(key.as_bytes())
+            .map_err(|e| Error::Storage(format!("read channel PTS: {e}")))? else {
+            return Ok(None);
+        };
+        std::str::from_utf8(&bytes).ok().and_then(|s| s.trim().parse().ok())
+            .map(Some).ok_or_else(|| Error::Storage("invalid channel PTS".into()))
+    }
+
+    // No remote fetches, projection repair or thumbnail work on a list read.
+    pub(crate) fn read_local_channels(
+        &self, uid: &str, keys: Vec<(u64, i32)>, limit: usize,
+    ) -> Result<Vec<crate::LocalChannelRead>> {
+        let tree = self.account_tree(uid, ACCOUNT_TREE_KV)?;
+        keys.into_iter().map(|(id, kind)| {
+            let state = crate::ChannelSyncSnapshot {
+                local_pts: Self::read_channel_pts(&tree, &crate::State::resume_channel_pts_key(id, kind))?.unwrap_or(0),
+                server_pts: Self::read_channel_pts(&tree, &crate::State::server_pts_key(id, kind))?,
+                unread: self.get_channel_unread_count(uid, id, kind)?,
+            };
+            let messages = if limit == 0 { Vec::new() } else {
+                self.list_messages(uid, id, kind, limit, 0)?
+            };
+            Ok(crate::LocalChannelRead { id, kind, state, messages })
+        }).collect()
+    }
+
+    pub(crate) fn channel_snapshot(&self, uid: &str, id: u64, kind: i32) -> Result<crate::ChannelSyncSnapshot> {
+        let tree = self.account_tree(uid, ACCOUNT_TREE_KV)?;
+        Ok(crate::ChannelSyncSnapshot {
+            local_pts: Self::read_channel_pts(&tree, &crate::State::resume_channel_pts_key(id, kind))?.unwrap_or(0),
+            server_pts: Self::read_channel_pts(&tree, &crate::State::server_pts_key(id, kind))?,
+            unread: self.get_channel_unread_count(uid, id, kind)?,
+        })
+    }
+
+    // One storage actor turn per page. Fresh pages publish only actual remote
+    // observations. Cached pages revalidate through the first deferred gap.
+    pub(crate) fn observe_page(
+        &self, uid: &str, mut page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize,
+    ) -> Result<Vec<crate::AntiEntropyObservation>> {
+        let tree = self.account_tree(uid, ACCOUNT_TREE_KV)?;
+        let mut writes = sled::Batch::default();
+        let mut changed = false;
+        let mut stale = 0;
+        for row in &mut page {
+            let (id, kind) = row.key;
+            row.local_pts = Self::read_channel_pts(&tree, &crate::State::resume_channel_pts_key(id, kind))?.unwrap_or(0);
+            let Some(head) = row.server_pts else { continue };
+            let key = crate::State::server_pts_key(id, kind);
+            let previous = Self::read_channel_pts(&tree, &key)?;
+            if cached {
+                let latest = head.max(previous.unwrap_or(0));
+                row.server_pts = Some(latest);
+                if latest > row.local_pts {
+                    stale += 1;
+                    if stale > budget { break; }
+                }
+            } else if previous != Some(head) {
+                writes.insert(key.into_bytes(), head.to_string().into_bytes());
+                changed = true;
+            }
+        }
+        if changed {
+            tree.apply_batch(writes).map_err(|e| Error::Storage(format!("store server heads: {e}")))?;
+        }
+        Ok(page)
+    }
+
+    pub(crate) fn covered_zero(&self, uid: &str, id: u64, kind: i32) -> Result<bool> {
+        let conn = self.conn_for_user(uid)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM channel c JOIN channel_extra e
+                 ON e.channel_id=c.channel_id AND e.channel_type=c.channel_type
+                 WHERE c.channel_id=?1 AND c.channel_type=?2 AND c.unread_count=0
+                 AND COALESCE(c.is_deleted,0)=0 AND e.keep_pts >= (
+                     SELECT MAX(pts) FROM message WHERE channel_id=?1 AND channel_type=?2
+                 )
+             )"
+        ).map_err(|e| Error::Storage(format!("prepare covered unread: {e}")))?;
+        stmt.query_row(params![id as i64, kind], |r| r.get(0))
+            .map_err(|e| Error::Storage(format!("read covered unread: {e}")))
     }
 
     pub fn kv_put(&self, uid: &str, key: &str, value: &[u8]) -> Result<()> {
@@ -6234,6 +6365,34 @@ mod tests {
             hex::encode(rand_bytes)
         ));
         LocalStore::open_at(dir).expect("open test store")
+    }
+
+    #[test]
+    fn entity_batches_preserve_versions_and_rollback_on_late_errors() {
+        let store = test_store();
+        let uid = "10101";
+        let group = |group_id, version| crate::UpsertGroupInput {
+            group_id, version, name: Some(format!("g{version}")), avatar: String::new(),
+            owner_id: None, is_dismissed: false, member_count: None, created_at: 1, updated_at: 2,
+        };
+        let channel = |channel_id, version| crate::UpsertChannelInput {
+            channel_id, version, channel_type: 2, channel_name: format!("c{version}"),
+            channel_remark: String::new(), avatar: String::new(), unread_count: 1, top: 0,
+            mute: 0, last_msg_timestamp: 1, last_local_message_id: 1,
+            last_msg_content: String::new(), peer_user_id: None,
+        };
+        store.upsert_group_batch(uid, &[group(1, 4), group(1, 2)]).unwrap();
+        store.upsert_channel_batch(uid, &[channel(1, 4), channel(1, 2)]).unwrap();
+        store.conn_for_user(uid).unwrap().execute_batch(
+            r#"CREATE TEMP TRIGGER fail_group BEFORE INSERT ON "group"
+               WHEN NEW.group_id=3 BEGIN SELECT RAISE(ABORT,'injected'); END;
+               CREATE TEMP TRIGGER fail_channel BEFORE INSERT ON channel
+               WHEN NEW.channel_id=3 BEGIN SELECT RAISE(ABORT,'injected'); END;"#
+        ).unwrap();
+        assert!(store.upsert_group_batch(uid, &[group(1, 8), group(3, 1)]).is_err());
+        assert!(store.upsert_channel_batch(uid, &[channel(1, 8), channel(3, 1)]).is_err());
+        assert_eq!(store.get_group_by_id(uid, 1).unwrap().unwrap().version, 4);
+        assert_eq!(store.get_channel_by_id(uid, 1).unwrap().unwrap().version, 4);
     }
 
     /// 移动端 sled 不自己刷盘：没有这条线程，写进去的数据在 App 被杀时全丢
@@ -8683,6 +8842,25 @@ mod tests {
     }
 
     #[test]
+    fn cursor_page_rolls_back_and_preserves_the_highest_read() {
+        let store = test_store();
+        let uid = "10007001";
+        let rows = [(9, 2, 21), (9, 2, 11), (10, 2, 18)];
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "CREATE TRIGGER fail_tail BEFORE INSERT ON channel_extra WHEN NEW.channel_id=10
+             BEGIN SELECT RAISE(ABORT, 'tail'); END;"
+        ).unwrap();
+        assert!(store.project_read_page(uid, &rows).is_err());
+        let read = || store.conn_for_user(uid).unwrap().query_row(
+            "SELECT COALESCE(MAX(keep_pts),0) FROM channel_extra WHERE channel_id=9", [],
+            |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(read(), 0);
+        store.conn_for_user(uid).unwrap().execute_batch("DROP TRIGGER fail_tail").unwrap();
+        store.project_read_page(uid, &rows).unwrap();
+        assert_eq!(read(), 21);
+    }
+
+    #[test]
     fn project_channel_read_cursor_is_precise_and_monotonic() {
         let store = test_store();
         let uid = "10007001";
@@ -9290,6 +9468,11 @@ mod tests {
             .expect("get persisted channel")
             .expect("channel exists");
         assert_eq!(persisted.unread_count, 0);
+        assert!(store.covered_zero(uid, channel_id, channel_type).unwrap());
+        assert!(!store.covered_zero(uid, channel_id, 2).unwrap());
+        store.conn_for_user(uid).unwrap()
+            .execute("UPDATE channel_extra SET keep_pts=0 WHERE channel_id=9301", []).unwrap();
+        assert!(!store.covered_zero(uid, channel_id, channel_type).unwrap());
     }
 
     #[test]
