@@ -630,7 +630,21 @@ impl LocalStore {
         }
         std::fs::create_dir_all(&paths.normal_queue_path)
             .map_err(|e| Error::Storage(format!("create normal queue path: {e}")))?;
-        self.init_user_db(uid, &paths.db_path)?;
+        // Keep the migrated connection private until the queue migration has run.
+        // A checked-out connection is absent from the cache and cannot be shared.
+        let cached = self
+            .sqlite_conns
+            .lock()
+            .map_err(|_| Error::Storage("sqlite cache lock poisoned".into()))?
+            .remove(uid);
+        let ready = match cached {
+            Some(conn) if paths.db_path.is_file() => {
+                // Explicit ensure calls must still repair legacy user versions.
+                Self::repair_polluted_user_versions(&conn)?;
+                conn
+            }
+            _ => self.init_user_db(uid, &paths.db_path)?,
+        };
 
         // 迁移必须在任何人读 outbox 之前完成，否则从旧版本升上来的用户，
         // sled 里那些还没发出的消息就一直没人消费——表现为几条永远「发送中」。
@@ -672,10 +686,14 @@ impl LocalStore {
                 }
             }
         }
+        self.sqlite_conns
+            .lock()
+            .map_err(|_| Error::Storage("sqlite cache lock poisoned".into()))?
+            .insert(uid.to_owned(), ready);
         Ok(paths)
     }
 
-    fn init_user_db(&self, uid: &str, db_path: &Path) -> Result<()> {
+    fn init_user_db(&self, uid: &str, db_path: &Path) -> Result<Connection> {
         let mut conn =
             Connection::open(db_path).map_err(|e| Error::Storage(format!("open db: {e}")))?;
         let key = Self::derive_encryption_key(uid);
@@ -684,6 +702,9 @@ impl LocalStore {
 
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| Error::Storage(format!("set wal: {e}")))?;
+        let default_sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .map_err(|e| Error::Storage(format!("read default sync: {e}")))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| Error::Storage(format!("set sync: {e}")))?;
 
@@ -742,7 +763,10 @@ impl LocalStore {
         .map_err(|e| Error::Storage(format!("index message lookups: {e}")))?;
 
         Self::repair_polluted_user_versions(&conn)?;
-        Ok(())
+        // NORMAL is for initialization only. Match the original fresh reader.
+        conn.pragma_update(None, "synchronous", default_sync)
+            .map_err(|e| Error::Storage(format!("restore sync: {e}")))?;
+        Ok(conn)
     }
 
     /// 修复被写坏的 `user.version`，并补上 `profile_snapshot` 列。
@@ -848,14 +872,24 @@ impl LocalStore {
         let conn = if let Some(c) = cached {
             c
         } else {
-            // No cached connection, open a new one
-            let paths = self.ensure_user_storage(uid)?;
-            let c = Connection::open(paths.db_path)
-                .map_err(|e| Error::Storage(format!("open db: {e}")))?;
-            let key = Self::derive_encryption_key(uid);
-            c.pragma_update(None, "key", &key)
-                .map_err(|e| Error::Storage(format!("set db key: {e}")))?;
-            c
+            self.ensure_user_storage(uid)?;
+            let prepared = self
+                .sqlite_conns
+                .lock()
+                .map_err(|_| Error::Storage("sqlite cache lock poisoned".into()))?
+                .remove(uid);
+            match prepared {
+                Some(conn) => conn,
+                // A concurrent reader may have checked out the just-prepared connection.
+                None => {
+                    let c = Connection::open(self.storage_paths(uid).db_path)
+                        .map_err(|e| Error::Storage(format!("open db: {e}")))?;
+                    let key = Self::derive_encryption_key(uid);
+                    c.pragma_update(None, "key", &key)
+                        .map_err(|e| Error::Storage(format!("set db key: {e}")))?;
+                    c
+                }
+            }
         };
         Ok(ConnGuard {
             conn: Some(conn),
@@ -6469,6 +6503,28 @@ mod tests {
             paths.kv_path.file_name().and_then(|v| v.to_str()),
             Some("account.kv")
         );
+    }
+
+    #[test]
+    fn prepared_sqlite_connection_is_reused_only_by_its_owner() {
+        let store = test_store();
+        let paths = store.ensure_user_storage("101").unwrap();
+        {
+            let cache = store.sqlite_conns.lock().unwrap();
+            cache["101"].execute_batch("CREATE TEMP TABLE owner_probe(id INTEGER)").unwrap();
+        }
+        store.ensure_user_storage("101").unwrap();
+        let first = store.conn_for_user("101").unwrap();
+        first.execute("INSERT INTO owner_probe VALUES (1)", []).unwrap();
+        let other = store.conn_for_user("102").unwrap();
+        assert!(other.prepare("SELECT * FROM owner_probe").is_err());
+
+        let fresh = Connection::open(paths.db_path).unwrap();
+        fresh.pragma_update(None, "key", LocalStore::derive_encryption_key("101")).unwrap();
+        let sync = |db: &Connection| -> i64 {
+            db.pragma_query_value(None, "synchronous", |row| row.get(0)).unwrap()
+        };
+        assert_eq!(sync(&first), sync(&fresh));
     }
 
     #[test]
