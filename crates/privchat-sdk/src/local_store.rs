@@ -535,6 +535,10 @@ impl LocalStore {
     }
 
     fn open_account_db(&self, uid: &str) -> Result<sled::Db> {
+        self.open_account_db_for(uid, false)
+    }
+
+    fn open_account_db_for(&self, uid: &str, session_read: bool) -> Result<sled::Db> {
         let mut guard = self
             .account_dbs
             .lock()
@@ -542,7 +546,17 @@ impl LocalStore {
         if let Some(db) = guard.get(uid) {
             return Ok(db.clone());
         }
-        let paths = self.ensure_user_storage(uid)?;
+        // Existing Android sessions live in sled. Let conn_for_user prepare
+        // SQLite (including legacy outbox migration) before the first SQL read.
+        // Missing or legacy layouts still need directory and path migration.
+        let paths = self.storage_paths(uid);
+        let defer_messages = session_read
+            && cfg!(target_os = "android")
+            && paths.kv_path.join("db").is_file()
+            && paths.db_path.is_file();
+        if !defer_messages {
+            self.ensure_user_storage(uid)?;
+        }
         let db = Self::open_db(&paths.kv_path)?;
         guard.insert(uid.to_string(), db.clone());
         Ok(db)
@@ -1353,7 +1367,7 @@ impl LocalStore {
     }
 
     fn load_session_from_account(&self, uid: &str) -> Result<Option<SessionSnapshot>> {
-        let account_db = self.open_account_db(uid)?;
+        let account_db = self.open_account_db_for(uid, true)?;
         let auth = account_db
             .open_tree(ACCOUNT_TREE_AUTH)
             .map_err(|e| Error::Storage(format!("open auth tree: {e}")))?;
@@ -6354,13 +6368,12 @@ mod tests {
     use rand::RngCore;
     use rusqlite::params;
     use rusqlite::Connection;
-    use std::path::PathBuf;
 
     fn test_store() -> LocalStore {
         let mut rand_bytes = [0u8; 6];
         rand::thread_rng().fill_bytes(&mut rand_bytes);
-        let dir = PathBuf::from(format!(
-            "/tmp/privchat-rust-test-{}-{}",
+        let dir = std::env::temp_dir().join(format!(
+            "privchat-rust-test-{}-{}",
             chrono::Utc::now().timestamp_micros(),
             hex::encode(rand_bytes)
         ));
@@ -6818,6 +6831,36 @@ mod tests {
     }
 
     #[test]
+    fn cold_session_defers_sqlite_until_first_user_read() {
+        let store = test_store();
+        let base = store.base_dir.as_ref().clone();
+        let uid = "20191";
+        let login = LoginResult {
+            user_id: 20191,
+            token: "session-test".into(),
+            device_id: "device".into(),
+            refresh_token: None,
+            expires_at: 0,
+        };
+        store.save_login(uid, &login).unwrap();
+        drop(store);
+
+        let store = LocalStore::open_at(base).unwrap();
+        super::USER_DB_OPENS.set(0);
+        let session = store.load_session(uid).unwrap().unwrap();
+        assert_eq!(session.user_id, login.user_id);
+        assert_eq!(store.list_local_accounts().unwrap().0.as_deref(), Some(uid));
+        if cfg!(target_os = "android") {
+            assert_eq!(super::USER_DB_OPENS.get(), 0);
+        }
+        store.get_user_by_id(uid, login.user_id).unwrap();
+        assert_eq!(super::USER_DB_OPENS.get(), 1);
+        assert!(store.queues_migrated.lock().unwrap().contains(uid));
+        store.get_user_by_id(uid, login.user_id).unwrap();
+        assert_eq!(super::USER_DB_OPENS.get(), 1);
+    }
+
+    #[test]
     fn session_roundtrip_uses_encrypted_account_store() {
         let store = test_store();
         let uid = "20002";
@@ -7066,7 +7109,15 @@ mod tests {
     #[test]
     fn cold_queue_migration_prepares_sqlite_once() {
         let store = test_store();
-        let uid = "10003-sled-migrate";
+        let uid = "10003";
+        let login = LoginResult {
+            user_id: 10003,
+            token: "migration-test".into(),
+            device_id: "device".into(),
+            refresh_token: None,
+            expires_at: 0,
+        };
+        store.save_login(uid, &login).unwrap();
         let base = store.base_dir.as_ref().clone();
         let input = NewMessage {
             channel_id: 100,
@@ -7097,13 +7148,14 @@ mod tests {
 
         let reopened = LocalStore::open_at(base).unwrap();
         super::USER_DB_OPENS.set(0);
-        reopened.ensure_user_storage(uid).unwrap();
-        assert_eq!(super::USER_DB_OPENS.get(), 1, "nested SQLite initialization");
+        assert!(reopened.load_session(uid).unwrap().is_some());
+        // No explicit ensure: the first outbox read must migrate both queues.
         for (kind, expected) in [("message", id), ("attachment", other)] {
             let rows = reopened.outbox_peek(uid, kind, 10, i64::MAX).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].0, expected);
         }
+        assert_eq!(super::USER_DB_OPENS.get(), 1, "nested SQLite initialization");
         drop(reopened);
     }
 
@@ -7946,11 +7998,15 @@ mod tests {
     /// 其中一份。
     #[test]
     fn display_order_matches_the_typescript_fixture() {
-        let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../privchat-docs/fixtures/display-order.json"
-        ))
-        .expect("read shared display-order fixture");
+        // Device test binaries cannot read paths on the build host.
+        let fixtures = std::env::var_os("PRIVCHAT_TEST_FIXTURES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../privchat-docs/fixtures")
+            });
+        let raw = std::fs::read_to_string(fixtures.join("display-order.json"))
+            .expect("read shared display-order fixture");
         let fixture: serde_json::Value = serde_json::from_str(&raw).expect("parse shared fixture");
 
         let store = test_store();
