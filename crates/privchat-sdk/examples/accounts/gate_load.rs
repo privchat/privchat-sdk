@@ -493,9 +493,63 @@ pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
         }
         let text = format!("{prefix}{i}");
         let t = Instant::now();
-        let (r, read_us, submit_us) = manager
-            .send_text_timed("alice", channel, DIRECT_SYNC_CHANNEL_TYPE, &text)
-            .await?;
+        let (r, read_us, submit_us) = if i == 15 && dir.join("freeze-probe").exists() {
+            use privchat_protocol::rpc::sync::ClientSubmitResponse;
+            let req = manager.prepare_text("alice", channel, DIRECT_SYNC_CHANNEL_TYPE, &text).await?;
+            let wait_flag = |name: &'static str| async move {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    while !dir.join(name).exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await
+            };
+            std::fs::write(dir.join("head-ready"), channel.to_string())?;
+            wait_flag("submit-now").await?;
+            let submit = Instant::now();
+            let send = || manager.rpc_typed::<_, ClientSubmitResponse>(
+                "alice", privchat_protocol::rpc::routes::sync::SUBMIT, &req,
+            );
+            let response = match send().await {
+                Ok(r) => r,
+                Err(e) if dir.join("freeze-timeout").exists() && matches!(
+                    e.downcast_ref::<privchat_sdk::Error>(),
+                    Some(privchat_sdk::Error::Server { code, message })
+                        if *code == privchat_protocol::ErrorCode::ServiceUnavailable.code()
+                            && message == "Msg ingress busy"
+                ) => {
+                    std::fs::write(dir.join("refused.tmp"), format!("{}|{}|{}|{}",
+                        channel, req.local_message_id, req.last_pts, submit.elapsed().as_millis()))?;
+                    std::fs::rename(dir.join("refused.tmp"), dir.join("refused"))?;
+                    wait_flag("retry-now").await?;
+                    let ack = send().await?;
+                    std::fs::write(dir.join("retry-acked"), "")?;
+                    wait_flag("projected").await?;
+                    let replay = send().await?;
+                    if !matches!(ack.decision, privchat_protocol::rpc::sync::ServerDecision::Accepted)
+                        || !matches!(replay.decision, privchat_protocol::rpc::sync::ServerDecision::Accepted)
+                        || ack.local_message_id != req.local_message_id || ack.pts != Some(req.last_pts + 1)
+                        || ack.server_msg_id.is_none() || replay.local_message_id != ack.local_message_id
+                        || replay.pts != ack.pts || replay.server_msg_id != ack.server_msg_id
+                        || replay.server_timestamp != ack.server_timestamp {
+                        return Err(Error::other(format!(
+                            "retry receipt changed after route thaw local={} pts={} id={} replay_local={} replay_pts={} replay_id={} timestamp={} delta_ms={}",
+                            ack.local_message_id == req.local_message_id, ack.pts == Some(req.last_pts + 1),
+                            ack.server_msg_id.is_some(), replay.local_message_id == ack.local_message_id,
+                            replay.pts == ack.pts, replay.server_msg_id == ack.server_msg_id,
+                            replay.server_timestamp == ack.server_timestamp, replay.server_timestamp - ack.server_timestamp
+                        )).into());
+                    }
+                    std::fs::write(dir.join("replayed.tmp"), format!("{}|{}|{}",
+                        ack.server_msg_id.unwrap(), req.last_pts + 1, ack.server_timestamp))?;
+                    std::fs::rename(dir.join("replayed.tmp"), dir.join("replayed"))?;
+                    ack
+                }
+                Err(e) => return Err(e),
+            };
+            (response, (submit - t).as_micros(), submit.elapsed().as_micros())
+        } else {
+            manager.send_text_timed("alice", channel, DIRECT_SYNC_CHANNEL_TYPE, &text).await?
+        };
         let micros = t.elapsed().as_micros();
         let (Some(id), Some(pts)) = (r.server_msg_id, r.pts) else {
             return Err(Error::other(format!("missing ACK at {i}: {:?}", r.decision)).into());

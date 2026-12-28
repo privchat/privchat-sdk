@@ -47,6 +47,20 @@ impl LocalReader {
             })
             .await
     }
+    /// Read one pending message (including delayed retries) in a single
+    /// storage actor turn, even while the network actor awaits its receipt.
+    pub async fn pending_outbound_message(&self, id: u64) -> Result<Option<StoredMessage>> {
+        self.storage
+            .read_scoped(self.owner_uid.clone(), move |store, uid| {
+                if store.message_pending(uid, id)? {
+                    store.get_message_by_id(uid, id)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await
+    }
+
     pub async fn session(&self) -> Result<Option<SessionSnapshot>> {
         self.storage
             .read_scoped(self.owner_uid.clone(), |s, u| s.load_session(u))
@@ -267,6 +281,7 @@ mod tests {
         // The unreleased actor barrier proves isolation. This watchdog is not a latency SLO.
         let reads = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             assert_eq!(reader.session().await.unwrap().unwrap().user_id, 10001);
+            assert!(reader.pending_outbound_message(99502).await.unwrap().is_none());
             reader.channels(10, 0).await.unwrap();
             assert_eq!(reader.friends(10, 0).await.unwrap()[0].user_id, 55);
             reader.groups(10, 0).await.unwrap();
@@ -290,6 +305,7 @@ mod tests {
             .save_current_uid("10002".into())
             .await
             .unwrap();
+        assert!(reader.pending_outbound_message(99502).await.is_err());
         assert!(
             reader.friends(10, 0).await.is_err(),
             "old reader must never read another account"

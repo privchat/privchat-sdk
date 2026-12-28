@@ -242,18 +242,17 @@ pub async fn child(mode: &str) -> BoxResult<()> {
             .await?;
         signal(&dir, "local-row", id.to_string())?;
         await_marker(&dir, "commit-confirmed").await?;
-        let row = sdk
-            .get_message_by_id(id)
+        // The test intentionally blackholes the ACK. Queueing this audit
+        // behind network retries can outlast the server's projection pause.
+        let reader = sdk
+            .local_reader()
+            .await?
+            .ok_or_else(|| std::io::Error::other("missing sender account"))?;
+        let row = reader
+            .pending_outbound_message(id)
             .await?
             .ok_or_else(|| std::io::Error::other("lost local outbox row"))?;
-        if row.status == 2
-            || row.server_message_id.is_some()
-            || !sdk
-                .peek_outbound_messages(100)
-                .await?
-                .iter()
-                .any(|row| row.message_id == id)
-        {
+        if row.status == 2 || row.server_message_id.is_some() {
             return Err(
                 std::io::Error::other("sender learned the ACK before the injected crash").into(),
             );

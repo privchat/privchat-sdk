@@ -1946,6 +1946,16 @@ impl LocalStore {
         Ok(results)
     }
 
+    // Cache SQL per account connection. Each call still binds its own inputs
+    // and participates in the caller's transaction, including rollback.
+    fn timeline_statement<'a>(
+        conn: &'a Connection,
+        sql: &'static str,
+    ) -> Result<rusqlite::CachedStatement<'a>> {
+        conn.prepare_cached(sql)
+            .map_err(|e| Error::Storage(format!("prepare timeline statement: {e}")))
+    }
+
     fn apply_timeline_row(
         tx: &rusqlite::Transaction<'_>, current: Option<u64>,
         input: &UpsertRemoteMessageInput, may_bump: bool,
@@ -1954,17 +1964,16 @@ impl LocalStore {
         let message = Self::upsert_one_in_tx(tx, input, now, current)?;
         let channel = input.channel_id as i64;
         let kind = input.channel_type;
-        let keep: Option<i64> = tx.query_row(
-            "SELECT keep_pts FROM channel_extra WHERE channel_id=?1 AND channel_type=?2",
-            params![channel, kind], |r| r.get(0),
-        ).optional().map_err(|e| Error::Storage(format!("timeline cursor: {e}")))?;
+        let keep: Option<i64> = Self::timeline_statement(tx,
+            "SELECT keep_pts FROM channel_extra WHERE channel_id=?1 AND channel_type=?2")?
+            .query_row(params![channel, kind], |r| r.get(0)).optional().map_err(|e| Error::Storage(format!("timeline cursor: {e}")))?;
         let bump = may_bump && message.inserted_new && current != Some(input.from_uid)
             && keep.is_none_or(|pts| input.pts > pts);
 
         // Select the same indexed timeline head as get_channel_by_id. Neither
         // a replay nor an older arrival may replace a newer local preview.
         // Leave entity version, peer identity and user preferences untouched.
-        let project = || tx.execute(
+        let project = || Self::timeline_statement(tx,
             "UPDATE channel SET
                (last_local_message_id,last_msg_timestamp,last_msg_content,unread_count) = (
                  SELECT m.id,m.created_at,COALESCE(m.content,''),
@@ -1975,9 +1984,8 @@ impl LocalStore {
                           CASE WHEN COALESCE(m.server_message_id,0)<=0 THEN 1 ELSE 0 END DESC,
                           COALESCE(m.server_message_id,0) DESC, m.id DESC LIMIT 1
                ), updated_at=?5
-             WHERE channel_id=?1 AND channel_type=?2 AND COALESCE(is_deleted,0)=0",
-            params![channel, kind, keep, bump, now],
-        ).map_err(|e| Error::Storage(format!("timeline preview: {e}")));
+             WHERE channel_id=?1 AND channel_type=?2 AND COALESCE(is_deleted,0)=0")?
+            .execute(params![channel, kind, keep, bump, now]).map_err(|e| Error::Storage(format!("timeline preview: {e}")));
         let mut hydrate_peer = None;
         if project()? == 0 {
             let peer = (kind == crate::ChannelType::Direct.as_wire() as i32
@@ -1985,16 +1993,15 @@ impl LocalStore {
                 && input.from_uid != crate::SYSTEM_ACCOUNT_UID).then_some(input.from_uid);
             // A local placeholder has version zero. Never revive a newer
             // tombstone or allow an old replay to move its timestamp back.
-            let created = tx.execute(
+            let created = Self::timeline_statement(tx,
                 "INSERT INTO channel(channel_id,channel_type,channel_name,channel_remark,avatar,
                     unread_count,top,mute,version,updated_at,created_at,peer_user_id)
                  VALUES (?1,?2,'','','',0,0,0,0,?3,?3,?4)
                  ON CONFLICT(channel_id) DO UPDATE SET is_deleted=0,unread_count=0,
                     peer_user_id=COALESCE(channel.peer_user_id,excluded.peer_user_id)
                  WHERE channel.channel_type=?2 AND channel.is_deleted=1 AND channel.version=0
-                   AND (SELECT created_at FROM message WHERE id=?5)>IFNULL(channel.last_msg_timestamp,0)",
-                params![channel, kind, now, peer, message.message_id],
-            ).map_err(|e| Error::Storage(format!("timeline channel: {e}")))?;
+                   AND (SELECT created_at FROM message WHERE id=?5)>IFNULL(channel.last_msg_timestamp,0)")?
+                .execute(params![channel, kind, now, peer, message.message_id]).map_err(|e| Error::Storage(format!("timeline channel: {e}")))?;
             if created != 0 {
                 if project()? != 1 {
                     return Err(Error::Storage("missing timeline channel after insert".into()));
@@ -2043,21 +2050,20 @@ impl LocalStore {
             .map(|current| current == input.from_uid)
             .unwrap_or(false);
 
-        let existed: Option<(i64, i64, i64)> = tx
-            .query_row(
+        let existed: Option<(i64, i64, i64)> = Self::timeline_statement(tx,
                 "SELECT id, COALESCE(order_seq, 0), COALESCE(pts, 0)
-                 FROM message WHERE server_message_id = ?1 LIMIT 1",
-                params![input.server_message_id as i64],
+                 FROM message WHERE server_message_id = ?1 LIMIT 1")?
+                .query_row(params![input.server_message_id as i64],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|e| Error::Storage(format!("query remote message: {e}")))?;
 
         let existed_by_local: Option<(i64, i64, i64)> = if from_self && input.local_message_id > 0 {
-            tx.query_row(
+            Self::timeline_statement(tx,
                 "SELECT id, COALESCE(order_seq, 0), COALESCE(pts, 0)
-                 FROM message WHERE from_uid = ?1 AND local_message_id = ?2 LIMIT 1",
-                params![input.from_uid as i64, input.local_message_id as i64],
+                 FROM message WHERE from_uid = ?1 AND local_message_id = ?2 LIMIT 1")?
+                .query_row(params![input.from_uid as i64, input.local_message_id as i64],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
@@ -2067,7 +2073,7 @@ impl LocalStore {
         };
 
         let update_row = |row_id: i64| -> Result<()> {
-            tx.execute(
+            Self::timeline_statement(tx,
                 "UPDATE message
                  SET channel_id = ?1, channel_type = ?2, timestamp = ?3, from_uid = ?4,
                      type = ?5, content = ?6, status = ?7, updated_at = ?8, searchable_word = ?9,
@@ -2095,8 +2101,8 @@ impl LocalStore {
                          ELSE created_at_precision
                      END,
                      mime_type = COALESCE(?17, mime_type)
-                 WHERE id = ?16",
-                params![
+                 WHERE id = ?16")?
+                .execute(params![
                     input.channel_id as i64,
                     input.channel_type,
                     input.timestamp,
@@ -2178,13 +2184,13 @@ impl LocalStore {
             });
         }
 
-        tx.execute(
+        Self::timeline_statement(tx,
             "INSERT INTO message (
                 server_message_id, pts, channel_id, channel_type, timestamp, from_uid, type,
                 content, status, created_at, updated_at, searchable_word, local_message_id,
                 setting, order_seq, extra, mime_type, created_at_precision
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?17, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?18)",
-            params![
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?17, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?18)")?
+            .execute(params![
                 input.server_message_id as i64,
                 input.pts,
                 input.channel_id as i64,
@@ -5087,6 +5093,17 @@ impl LocalStore {
         })
     }
 
+    pub(crate) fn message_pending(&self, uid: &str, id: u64) -> Result<bool> {
+        self.conn_for_user(uid)?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox
+                 WHERE command_type = 'message' AND status = 'pending' AND message_id = ?1)",
+                params![id as i64],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Storage(format!("pending message lookup: {e}")))
+    }
+
     /// 到期的出站命令，最老的先来。
     /// `(local_message_id, command_type, channel_id, payload, route_key, retry_count)`
     pub fn outbox_peek(
@@ -7202,7 +7219,10 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].0, id);
 
+        assert!(store.message_pending(uid, id).unwrap());
+        assert!(!store.message_pending(uid, id + 1).unwrap());
         store.outbox_ack_sent(uid, id, 900_777, 42).expect("ack");
+        assert!(!store.message_pending(uid, id).unwrap());
 
         let row = store
             .get_message_by_id(uid, id)

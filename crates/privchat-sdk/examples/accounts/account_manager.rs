@@ -656,6 +656,20 @@ impl MultiAccountManager {
         text: &str,
     ) -> BoxResult<(ClientSubmitResponse, u128, u128)> {
         let start = std::time::Instant::now();
+        let request = self.prepare_text(key, channel_id, channel_type, text).await?;
+        let submit = std::time::Instant::now();
+        let response = self.rpc_typed(key, routes::sync::SUBMIT, &request).await?;
+        Ok((response, (submit - start).as_micros(), submit.elapsed().as_micros()))
+    }
+
+    // Tests can hold or replay this exact request without generating another ID.
+    pub async fn prepare_text(
+        &self,
+        key: &str,
+        channel_id: u64,
+        channel_type: u8,
+        text: &str,
+    ) -> BoxResult<ClientSubmitRequest> {
         let pts: GetChannelPtsResponse = self
             .rpc_typed(
                 key,
@@ -667,26 +681,19 @@ impl MultiAccountManager {
             )
             .await?;
 
-        let submit = std::time::Instant::now();
-        let response = self.rpc_typed(
-            key,
-            routes::sync::SUBMIT,
-            &ClientSubmitRequest {
-                local_message_id: next_local_message_id(),
-                channel_id,
-                channel_type,
-                last_pts: pts.current_pts,
-                command_type: "text".to_string(),
-                payload: serde_json::json!({
-                    "content": text,
-                    "metadata": serde_json::Value::Null,
-                }),
-                client_timestamp: now_millis(),
-                device_id: None,
-            },
-        )
-        .await?;
-        Ok((response, (submit - start).as_micros(), submit.elapsed().as_micros()))
+        Ok(ClientSubmitRequest {
+            local_message_id: next_local_message_id(),
+            channel_id,
+            channel_type,
+            last_pts: pts.current_pts,
+            command_type: "text".to_string(),
+            payload: serde_json::json!({
+                "content": text,
+                "metadata": serde_json::Value::Null,
+            }),
+            client_timestamp: now_millis(),
+            device_id: None,
+        })
     }
 
     pub async fn message_history(
