@@ -55,12 +55,11 @@ enum StorageCmd {
         uid: String,
         resp: oneshot::Sender<Result<bool>>,
     },
-    UpdateAuthenticatedSession {
-        uid: String,
+    CommitAuthenticated {
+        user_id: u64,
         access_token: String,
         device_id: String,
-        expires_at: Option<u64>,
-        resp: oneshot::Sender<Result<()>>,
+        resp: oneshot::Sender<Result<bool>>,
     },
     LoadAccessToken {
         uid: String,
@@ -91,10 +90,6 @@ enum StorageCmd {
     ListLocalAccounts {
         queued: std::time::Instant,
         resp: oneshot::Sender<Result<(Option<String>, Vec<LocalAccountEntry>)>>,
-    },
-    FlushUser {
-        uid: String,
-        resp: oneshot::Sender<Result<()>>,
     },
     CreateLocalMessage {
         local_message_id: u64,
@@ -703,24 +698,22 @@ impl StorageHandle {
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
 
-    pub async fn update_authenticated_session(
+    pub async fn commit_authenticated(
         &self,
-        uid: String,
+        user_id: u64,
         access_token: String,
         device_id: String,
-        expires_at: Option<u64>,
-    ) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
+    ) -> Result<bool> {
+        let (resp, rx) = oneshot::channel();
         self.tx
-            .send(StorageCmd::UpdateAuthenticatedSession {
-                uid,
+            .send(StorageCmd::CommitAuthenticated {
+                user_id,
                 access_token,
                 device_id,
-                expires_at,
-                resp: resp_tx,
+                resp,
             })
             .map_err(|_| Error::ActorClosed)?;
-        resp_rx.await.map_err(|_| Error::ActorClosed)?
+        rx.await.map_err(|_| Error::ActorClosed)?
     }
 
     pub async fn load_access_token(&self, uid: String) -> Result<Option<String>> {
@@ -792,14 +785,6 @@ impl StorageHandle {
                 queued: std::time::Instant::now(),
                 resp: resp_tx,
             })
-            .map_err(|_| Error::ActorClosed)?;
-        resp_rx.await.map_err(|_| Error::ActorClosed)?
-    }
-
-    pub async fn flush_user(&self, uid: String) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(StorageCmd::FlushUser { uid, resp: resp_tx })
             .map_err(|_| Error::ActorClosed)?;
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
@@ -2262,7 +2247,8 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
     match cmd {
         StorageCmd::LocalRead(read) => read(store),
         StorageCmd::SaveLogin { uid, login, resp } => {
-            let _ = resp.send(store.save_login(&uid, &login));
+            let result = store.save_login(&uid, &login).and_then(|_| store.flush_user(&uid));
+            let _ = resp.send(result);
         }
         StorageCmd::SetBootstrapCompleted {
             uid,
@@ -2280,19 +2266,13 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::LoadBootstrapCompleted { uid, resp } => {
             let _ = resp.send(store.load_bootstrap_completed(&uid));
         }
-        StorageCmd::UpdateAuthenticatedSession {
-            uid,
+        StorageCmd::CommitAuthenticated {
+            user_id,
             access_token,
             device_id,
-            expires_at,
             resp,
         } => {
-            let _ = resp.send(store.update_authenticated_session(
-                &uid,
-                &access_token,
-                &device_id,
-                expires_at,
-            ));
+            let _ = resp.send(store.commit_authenticated(user_id, access_token, device_id));
         }
         StorageCmd::LoadAccessToken { uid, resp } => {
             let _ = resp.send(store.load_access_token(&uid));
@@ -2333,9 +2313,6 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
                     (start - queued).as_micros(), start.elapsed().as_micros());
             }
             let _ = resp.send(result);
-        }
-        StorageCmd::FlushUser { uid, resp } => {
-            let _ = resp.send(store.flush_user(&uid));
         }
         StorageCmd::CreateLocalMessage {
             local_message_id,

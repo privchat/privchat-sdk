@@ -9123,7 +9123,6 @@ impl State {
         };
         let uid = out.user_id.to_string();
         self.storage.save_login(uid.clone(), out.clone()).await?;
-        self.storage.flush_user(uid.clone()).await?;
         self.current_uid = Some(uid);
         self.download_manager.cancel_all_scoped();
         self.session_epoch += 1;
@@ -9202,7 +9201,6 @@ impl State {
         };
         let uid = out.user_id.to_string();
         self.storage.save_login(uid.clone(), out.clone()).await?;
-        self.storage.flush_user(uid.clone()).await?;
         self.current_uid = Some(uid);
         self.download_manager.cancel_all_scoped();
         self.session_epoch += 1;
@@ -9298,51 +9296,9 @@ impl State {
         // authenticate() 的职责只是用当前 access_token 握手；不应覆盖 login/register 写入的
         // refresh_token 或过期时间。若该用户已有会话，原子更新 access_token 与设备绑定；否则才走
         // save_login（用于外部认证首次 handshake，无 refresh_token）。
-        let existing_session = self.storage.load_session(uid.clone()).await?;
-        if let Some(existing) = existing_session.as_ref() {
-            // 冷启动 restore：从持久化 snapshot 恢复 bootstrap_completed，与自动重连路径
-            // （restore_persisted_session）保持一致。否则每次冷启动 bootstrap_completed 停留在
-            // false → ① 本地优先读（get_channels 等）被 current_uid_required gate 拒绝，UI 只能
-            // 等网络 sync 才出会话；② 后续 run_bootstrap_sync 被迫走全量而非增量 resume。
-            // full_rebuild_required() 仍是安全网：本地 store 需重建时即便标记为 true 也会走全量。
-            self.bootstrap_completed = existing.bootstrap_completed;
-        } else {
-            // 没有快照 ≠ 没同步过。退出登录只删凭证，账号的 bootstrap 水位仍在盘上，
-            // 只是读不进快照里了。不在这里补读，同一个账号重新登录就会被当成新账号
-            // 跑一遍全量 bootstrap——本地库明明还是全的。
-            self.bootstrap_completed = self
-                .storage
-                .load_bootstrap_completed(uid.clone())
-                .await
-                .unwrap_or(false);
-        }
-        if existing_session.is_some() {
-            self.storage
-                .update_authenticated_session(
-                    uid.clone(),
-                    token_for_persist,
-                    device_id_for_persist,
-                    None,
-                )
-                .await?;
-            // Credential updates do not write K_CUR_UID. Keep the active account pointer
-            // 与本次 authenticate 的 uid 对齐，避免后续 with_uid! 命令读到 None。
-            self.storage.save_current_uid(uid.clone()).await?;
-        } else {
-            self.storage
-                .save_login(
-                    uid.clone(),
-                    LoginResult {
-                        user_id,
-                        token: token_for_persist,
-                        device_id: device_id_for_persist,
-                        refresh_token: None,
-                        expires_at: 0,
-                    },
-                )
-                .await?;
-        }
-        self.storage.flush_user(uid.clone()).await?;
+        self.bootstrap_completed = self.storage
+            .commit_authenticated(user_id, token_for_persist, device_id_for_persist)
+            .await?;
         self.current_uid = Some(uid);
         // The same handshake also restores a dropped transport. Only the
         // explicit Authenticate command establishes a new session epoch.

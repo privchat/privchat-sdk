@@ -919,6 +919,38 @@ impl LocalStore {
         })
     }
 
+    // One storage turn, including the durability barrier. ConnAuth usually
+    // confirms the credential just saved by login. Compare the decrypted
+    // snapshot inside this turn so a concurrent account change cannot race it.
+    pub(crate) fn commit_authenticated(
+        &self,
+        user_id: u64,
+        token: String,
+        device_id: String,
+    ) -> Result<bool> {
+        let uid = user_id.to_string();
+        let completed = if let Some(session) = self.load_session(&uid)? {
+            if session.token != token || session.device_id != device_id {
+                self.update_authenticated_session(&uid, &token, &device_id, None)?;
+            }
+            self.save_current_uid(&uid)?;
+            session.bootstrap_completed
+        } else {
+            // Logout removes credentials but retains the bootstrap watermark.
+            let completed = self.load_bootstrap_completed(&uid)?;
+            self.save_login(&uid, &LoginResult {
+                user_id,
+                token,
+                device_id,
+                refresh_token: None,
+                expires_at: 0,
+            })?;
+            completed
+        };
+        self.flush_user(&uid)?;
+        Ok(completed)
+    }
+
     pub fn save_login(&self, uid: &str, login: &LoginResult) -> Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
         let bootstrap_completed = self.load_bootstrap_completed(uid)?;
@@ -6901,6 +6933,28 @@ mod tests {
         assert!(store.queues_migrated.lock().unwrap().contains(uid));
         store.get_user_by_id(uid, login.user_id).unwrap();
         assert_eq!(super::USER_DB_OPENS.get(), 1);
+    }
+
+    #[test]
+    fn authenticate_reuses_only_matching_credentials_and_preserves_bootstrap() {
+        use super::{ACCOUNT_TREE_AUTH, K_ACCESS_TOKEN_ENC};
+        let store = test_store();
+        let commit = |token: &str, device: &str| {
+            store.commit_authenticated(42, token.to_owned(), device.to_owned())
+        };
+        assert!(!commit("one", "phone").unwrap());
+        store.set_bootstrap_completed("42", true).unwrap();
+        let auth = store.account_tree("42", ACCOUNT_TREE_AUTH).unwrap();
+        let encrypted = || auth.get(K_ACCESS_TOKEN_ENC).unwrap().unwrap();
+        let first = encrypted();
+        assert!(commit("one", "phone").unwrap());
+        assert_eq!(encrypted(), first);
+        assert!(commit("one", "tablet").unwrap());
+        assert_eq!(store.load_session("42").unwrap().unwrap().device_id, "tablet");
+        assert!(commit("two", "tablet").unwrap());
+        assert_eq!(store.load_session("42").unwrap().unwrap().token, "two");
+        store.corrupt_session_for_test("42").unwrap();
+        assert!(commit("two", "tablet").is_err());
     }
 
     #[test]
