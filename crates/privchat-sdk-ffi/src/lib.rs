@@ -1751,6 +1751,12 @@ pub struct GroupQrCodeJoinResult {
     pub joined_at: Option<u64>,
 }
 
+#[derive(uniffi::Record)]
+pub struct LocalChannelPageItem {
+    pub state: ChannelSyncState,
+    pub messages: Vec<StoredMessage>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ChannelSyncState {
     pub channel_id: u64,
@@ -8200,6 +8206,24 @@ impl PrivchatClient {
     ) -> Result<i32, PrivchatFfiError> {
         self.get_channel_unread_count(channel_id, channel_type)
             .await
+    }
+
+    pub async fn read_local_channels(
+        &self, keys: Vec<GetChannelPtsInput>, message_limit: u32,
+    ) -> Result<Vec<LocalChannelPageItem>, PrivchatFfiError> {
+        let keys = keys.into_iter().map(|k| (k.channel_id, i32::from(k.channel_type))).collect();
+        let rows = self.inner.read_local_channels(keys, message_limit as usize).await?;
+        Ok(rows.into_iter().map(|row| LocalChannelPageItem {
+            state: ChannelSyncState {
+                channel_id: row.id,
+                channel_type: row.kind,
+                unread: row.state.unread,
+                local_pts: row.state.local_pts,
+                server_pts: row.state.server_pts,
+                needs_sync: row.state.needs_sync(),
+            },
+            messages: row.messages.into_iter().map(map_stored_message).collect(),
+        }).collect())
     }
 
     pub async fn get_channel_sync_state(

@@ -2518,6 +2518,23 @@ pub struct ChannelSyncSnapshot {
     pub unread: i32,
 }
 
+/// A local read page is scoped to one storage actor turn and one account.
+pub struct LocalChannelRead {
+    pub id: u64,
+    pub kind: i32,
+    pub state: ChannelSyncSnapshot,
+    pub messages: Vec<StoredMessage>,
+}
+
+fn validate_local_page(keys: &[(u64, i32)], limit: usize) -> Result<()> {
+    if keys.is_empty() || keys.len() > 64 || limit > 40 || keys.len() * limit > 640
+        || keys.iter().any(|&(id, kind)| id == 0 || !(0..=255).contains(&kind))
+    {
+        return Err(Error::InvalidState("invalid local channel read page".into()));
+    }
+    Ok(())
+}
+
 impl ChannelSyncSnapshot {
     pub fn needs_sync(&self) -> bool {
         self.server_pts != Some(self.local_pts)
@@ -3621,6 +3638,11 @@ enum Command {
         channel_id: u64,
         channel_type: i32,
         resp: oneshot::Sender<Result<Option<u64>>>,
+    },
+    ReadLocalChannels {
+        keys: Vec<(u64, i32)>,
+        limit: usize,
+        resp: oneshot::Sender<Result<Vec<crate::LocalChannelRead>>>,
     },
     ChannelSyncSnapshot {
         channel_id: u64,
@@ -7985,6 +8007,8 @@ impl State {
                     .as_ref()
                     .and_then(|uid| uid.parse::<u64>().ok())
                     .unwrap_or(0);
+                let mut read_page = Vec::new();
+                let trace = inbound_logs_enabled();
                 for item in items {
                     let payload = item
                         .payload
@@ -8009,7 +8033,12 @@ impl State {
                         .unwrap_or(1);
                     let reader_id = read_cursor.reader_id.unwrap_or(current_uid);
                     let read_pts = read_cursor.last_read_pts.unwrap_or(0);
-                    if reader_id == current_uid && read_pts > 0 {
+                    if reader_id == current_uid && read_pts > 0 && !trace {
+                        read_page.push((channel_id, channel_type, read_pts));
+                        if read_page.len() == 200 {
+                            self.storage.project_read_page(std::mem::take(&mut read_page)).await?;
+                        }
+                    } else if reader_id == current_uid && read_pts > 0 {
                         let unread_before = self
                             .storage
                             .get_channel_unread_count(channel_id, channel_type)
@@ -8034,6 +8063,7 @@ impl State {
                             );
                         }
                     } else if read_pts > 0 {
+                        self.storage.project_read_page(std::mem::take(&mut read_page)).await?;
                         self.storage.save_peer_read_pts(channel_id, channel_type, read_pts).await?;
                         emitted.push(SdkEvent::PeerReadPtsAdvanced {
                             channel_id,
@@ -8063,6 +8093,7 @@ impl State {
                         deleted: item.deleted,
                     });
                 }
+                self.storage.project_read_page(read_page).await?;
             }
             _ => {}
         }
@@ -17681,6 +17712,13 @@ impl PrivchatSdk {
                         };
                         let _ = resp.send(result);
                     }
+                    Command::ReadLocalChannels { keys, limit, resp } => {
+                        let result = match state.current_uid_required() {
+                            Ok(_) => state.storage.read_local_channels(keys, limit).await,
+                            Err(e) => Err(e),
+                        };
+                        let _ = resp.send(result);
+                    }
                     Command::ChannelSyncSnapshot { channel_id, channel_type, resp } => {
                         let _ = resp.send(state.channel_sync_snapshot(channel_id, channel_type).await);
                     }
@@ -20808,6 +20846,18 @@ impl PrivchatSdk {
     }
 
     /// No network I/O. Read all three fields in one actor turn to avoid mixing accounts.
+    /// Ordered, bounded local rows. A zero limit skips the message tables.
+    pub async fn read_local_channels(
+        &self, keys: Vec<(u64, i32)>, limit: usize,
+    ) -> Result<Vec<LocalChannelRead>> {
+        self.ensure_running()?;
+        validate_local_page(&keys, limit)?;
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(Command::ReadLocalChannels { keys, limit, resp })
+            .await.map_err(|_| self.actor_channel_error())?;
+        rx.await.map_err(|_| self.actor_channel_error())?
+    }
+
     pub async fn channel_sync_snapshot(&self, channel_id: u64, channel_type: i32) -> Result<ChannelSyncSnapshot> {
         self.ensure_running()?;
         let (resp, rx) = oneshot::channel();
@@ -23781,6 +23831,32 @@ mod tests {
         assert!(state.apply_entity_invalidation_push(&push("1:20")).await.is_err());
         assert!(state.load_resume_channel_pts(20, 1).await.is_none());
         state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_local_page_preserves_order_unknown_heads_and_duplicate_keys() {
+        let (state, dir) = new_seeded_state("bounded-local-page").await;
+        for (n, limit) in [(0, 0), (65, 0), (1, 41), (17, 40)] {
+            assert!(state.storage.read_local_channels(vec![(1, 1); n], limit).await.is_err());
+        }
+        assert!(crate::validate_local_page(&[(0, 1)], 1).is_err());
+        assert!(crate::validate_local_page(&[(1, -1)], 1).is_err());
+        let keys = vec![(9, 2), (3, 1), (9, 2)];
+        state.storage.observe_page(vec![AntiEntropyObservation {
+            key: (9, 2), local_pts: 0, server_pts: Some(11),
+        }], false, 1).await.unwrap();
+        for limit in [0, 40] {
+            let page = state.storage.read_local_channels(keys.clone(), limit).await.unwrap();
+            assert_eq!(page.len(), keys.len());
+            for (row, &(id, kind)) in page.iter().zip(&keys) {
+                assert_eq!((row.id, row.kind), (id, kind));
+                assert_eq!(row.state, state.channel_sync_snapshot(id, kind).await.unwrap());
+                assert_eq!(row.state.server_pts, (id == 9).then_some(11));
+                assert!(row.messages.is_empty());
+            }
+        }
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 

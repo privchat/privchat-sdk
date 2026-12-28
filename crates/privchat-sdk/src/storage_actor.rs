@@ -330,6 +330,10 @@ enum StorageCmd {
         message_id: u64,
         resp: oneshot::Sender<Result<Option<StoredMessageExtra>>>,
     },
+    ProjectReadPage {
+        rows: Vec<(u64, i32, u64)>,
+        resp: oneshot::Sender<Result<()>>,
+    },
     ProjectChannelReadCursor {
         channel_id: u64,
         channel_type: i32,
@@ -570,6 +574,11 @@ enum StorageCmd {
     ObservePage {
         page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize,
         resp: oneshot::Sender<Result<Vec<crate::AntiEntropyObservation>>>,
+    },
+    ReadLocalChannels {
+        keys: Vec<(u64, i32)>,
+        limit: usize,
+        resp: oneshot::Sender<Result<Vec<crate::LocalChannelRead>>>,
     },
     ChannelSnapshot {
         id: u64, kind: i32,
@@ -1432,6 +1441,13 @@ impl StorageHandle {
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
 
+    pub(crate) async fn project_read_page(&self, rows: Vec<(u64, i32, u64)>) -> Result<()> {
+        if rows.is_empty() { return Ok(()); }
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ProjectReadPage { rows, resp }).map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
     pub async fn project_channel_read_cursor(
         &self,
         channel_id: u64,
@@ -2114,6 +2130,16 @@ impl StorageHandle {
         rx.await.map_err(|_| Error::ActorClosed)?
     }
 
+    pub(crate) async fn read_local_channels(
+        &self, keys: Vec<(u64, i32)>, limit: usize,
+    ) -> Result<Vec<crate::LocalChannelRead>> {
+        crate::validate_local_page(&keys, limit)?;
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ReadLocalChannels { keys, limit, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
     pub(crate) async fn channel_snapshot(&self, id: u64, kind: i32) -> Result<crate::ChannelSyncSnapshot> {
         let (resp, rx) = oneshot::channel();
         self.tx.send(StorageCmd::ChannelSnapshot { id, kind, resp })
@@ -2694,6 +2720,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::GetMessageExtra { message_id, resp } => {
             with_uid!(resp, |uid| store.get_message_extra(&uid, message_id));
         }
+        StorageCmd::ProjectReadPage { rows, resp } => {
+            with_uid!(resp, |uid| store.project_read_page(&uid, &rows));
+        }
         StorageCmd::ProjectChannelReadCursor {
             channel_id,
             channel_type,
@@ -3064,6 +3093,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::ObservePage { page, cached, budget, resp } => {
             with_uid!(resp, |uid| store.observe_page(&uid, page, cached, budget));
+        }
+        StorageCmd::ReadLocalChannels { keys, limit, resp } => {
+            with_uid!(resp, |uid| store.read_local_channels(&uid, keys, limit));
         }
         StorageCmd::ChannelSnapshot { id, kind, resp } => {
             with_uid!(resp, |uid| store.channel_snapshot(&uid, id, kind));

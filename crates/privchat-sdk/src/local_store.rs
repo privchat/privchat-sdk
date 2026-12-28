@@ -5697,18 +5697,34 @@ impl LocalStore {
         channel_type: i32,
         last_read_pts: u64,
     ) -> Result<()> {
+        self.project_read_page(uid, &[(channel_id, channel_type, last_read_pts)])
+    }
+
+    pub(crate) fn project_read_page(&self, uid: &str, rows: &[(u64, i32, u64)]) -> Result<()> {
         let mut conn = self.conn_for_user(uid)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let uid_num = uid.parse::<u64>().unwrap_or(0);
         let tx = conn
             .transaction()
             .map_err(|e| Error::Storage(format!("project channel cursor begin tx: {e}")))?;
-        let existing_keep_pts: u64 = tx
-            .query_row(
-                "SELECT keep_pts
+        for &(channel_id, channel_type, last_read_pts) in rows {
+            Self::apply_read_cursor(&tx, uid_num, now_ms, channel_id, channel_type, last_read_pts)?;
+        }
+        tx.commit()
+            .map_err(|e| Error::Storage(format!("project channel cursor commit tx: {e}")))?;
+        Ok(())
+    }
+
+    fn apply_read_cursor(
+        tx: &rusqlite::Transaction<'_>, uid_num: u64, now_ms: i64,
+        channel_id: u64, channel_type: i32, last_read_pts: u64,
+    ) -> Result<()> {
+        let existing_keep_pts: u64 = tx.prepare_cached("SELECT keep_pts
                  FROM channel_extra
                  WHERE channel_id = ?1 AND channel_type = ?2
-                 LIMIT 1",
+                 LIMIT 1")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .query_row(
                 params![channel_id as i64, channel_type],
                 |r| Ok(r.get::<_, i64>(0)? as u64),
             )
@@ -5718,20 +5734,19 @@ impl LocalStore {
         let effective_read_pts = existing_keep_pts.max(last_read_pts);
 
         if effective_read_pts == existing_keep_pts {
-            tx.commit()
-                .map_err(|e| Error::Storage(format!("project channel cursor commit tx: {e}")))?;
             return Ok(());
         }
 
-        tx.execute(
-            "INSERT INTO channel_extra (
+        tx.prepare_cached("INSERT INTO channel_extra (
                 channel_id, channel_type, browse_to, keep_pts, keep_offset_y,
                 draft, draft_updated_at, version
             ) VALUES (?1, ?2, ?3, ?3, 0, '', 0, ?4)
             ON CONFLICT(channel_id, channel_type) DO UPDATE SET
                 browse_to = MAX(channel_extra.browse_to, excluded.browse_to),
                 keep_pts = MAX(channel_extra.keep_pts, excluded.keep_pts),
-                version = excluded.version",
+                version = excluded.version")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .execute(
             params![
                 channel_id as i64,
                 channel_type,
@@ -5741,8 +5756,7 @@ impl LocalStore {
         )
         .map_err(|e| Error::Storage(format!("project channel cursor upsert channel_extra: {e}")))?;
 
-        tx.execute(
-            "INSERT INTO message_extra (
+        tx.prepare_cached("INSERT INTO message_extra (
                 message_id, channel_id, channel_type, readed, readed_count, unread_count, extra_version
             )
             SELECT
@@ -5765,7 +5779,9 @@ impl LocalStore {
                     ELSE message_extra.readed_count
                 END,
                 unread_count = 0,
-                extra_version = excluded.extra_version",
+                extra_version = excluded.extra_version")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .execute(
             params![
                 channel_id as i64,
                 channel_type,
@@ -5776,15 +5792,15 @@ impl LocalStore {
         )
         .map_err(|e| Error::Storage(format!("project channel cursor upsert message_extra: {e}")))?;
 
-        let newly_read_unread_count: i64 = tx
-            .query_row(
-                "SELECT COUNT(1)
+        let newly_read_unread_count: i64 = tx.prepare_cached("SELECT COUNT(1)
                  FROM message m
                  WHERE m.channel_id = ?1
                    AND m.channel_type = ?2
                    AND m.from_uid != ?3
                    AND COALESCE(m.pts, 0) > ?4
-                   AND COALESCE(m.pts, 0) <= ?5",
+                   AND COALESCE(m.pts, 0) <= ?5")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .query_row(
                 params![
                     channel_id as i64,
                     channel_type,
@@ -5800,12 +5816,12 @@ impl LocalStore {
                 ))
             })?;
 
-        let existing_unread: Option<i64> = tx
-            .query_row(
-                "SELECT unread_count
+        let existing_unread: Option<i64> = tx.prepare_cached("SELECT unread_count
                  FROM channel
                  WHERE channel_id = ?1
-                 LIMIT 1",
+                 LIMIT 1")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .query_row(
                 params![channel_id as i64],
                 |r| r.get::<_, i64>(0),
             )
@@ -5823,17 +5839,16 @@ impl LocalStore {
         // upsert_channel 会带上服务端的 unread baseline，不丢状态。
         if let Some(current) = existing_unread {
             let unread_total = std::cmp::max(0, current.saturating_sub(newly_read_unread_count));
-            tx.execute(
-                "UPDATE channel
+            tx.prepare_cached("UPDATE channel
                     SET unread_count = ?2,
                         updated_at = ?3
-                  WHERE channel_id = ?1",
+                  WHERE channel_id = ?1")
+            .map_err(|e| Error::Storage(format!("prepare read projection: {e}")))?
+            .execute(
                 params![channel_id as i64, unread_total as i32, now_ms],
             )
             .map_err(|e| Error::Storage(format!("project channel cursor update channel: {e}")))?;
         }
-        tx.commit()
-            .map_err(|e| Error::Storage(format!("project channel cursor commit tx: {e}")))?;
         Ok(())
     }
 
@@ -6029,6 +6044,24 @@ impl LocalStore {
         };
         std::str::from_utf8(&bytes).ok().and_then(|s| s.trim().parse().ok())
             .map(Some).ok_or_else(|| Error::Storage("invalid channel PTS".into()))
+    }
+
+    // No remote fetches, projection repair or thumbnail work on a list read.
+    pub(crate) fn read_local_channels(
+        &self, uid: &str, keys: Vec<(u64, i32)>, limit: usize,
+    ) -> Result<Vec<crate::LocalChannelRead>> {
+        let tree = self.account_tree(uid, ACCOUNT_TREE_KV)?;
+        keys.into_iter().map(|(id, kind)| {
+            let state = crate::ChannelSyncSnapshot {
+                local_pts: Self::read_channel_pts(&tree, &crate::State::resume_channel_pts_key(id, kind))?.unwrap_or(0),
+                server_pts: Self::read_channel_pts(&tree, &crate::State::server_pts_key(id, kind))?,
+                unread: self.get_channel_unread_count(uid, id, kind)?,
+            };
+            let messages = if limit == 0 { Vec::new() } else {
+                self.list_messages(uid, id, kind, limit, 0)?
+            };
+            Ok(crate::LocalChannelRead { id, kind, state, messages })
+        }).collect()
     }
 
     pub(crate) fn channel_snapshot(&self, uid: &str, id: u64, kind: i32) -> Result<crate::ChannelSyncSnapshot> {
@@ -8786,6 +8819,25 @@ mod tests {
             .expect("get total unread exclude muted");
         assert_eq!(total_all, 13);
         assert_eq!(total_no_mute, 5);
+    }
+
+    #[test]
+    fn cursor_page_rolls_back_and_preserves_the_highest_read() {
+        let store = test_store();
+        let uid = "10007001";
+        let rows = [(9, 2, 21), (9, 2, 11), (10, 2, 18)];
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "CREATE TRIGGER fail_tail BEFORE INSERT ON channel_extra WHEN NEW.channel_id=10
+             BEGIN SELECT RAISE(ABORT, 'tail'); END;"
+        ).unwrap();
+        assert!(store.project_read_page(uid, &rows).is_err());
+        let read = || store.conn_for_user(uid).unwrap().query_row(
+            "SELECT COALESCE(MAX(keep_pts),0) FROM channel_extra WHERE channel_id=9", [],
+            |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(read(), 0);
+        store.conn_for_user(uid).unwrap().execute_batch("DROP TRIGGER fail_tail").unwrap();
+        store.project_read_page(uid, &rows).unwrap();
+        assert_eq!(read(), 21);
     }
 
     #[test]
