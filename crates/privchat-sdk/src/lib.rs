@@ -4311,6 +4311,26 @@ where
     }
 }
 
+// A deferred scan gets a head start, but must still yield to interactive RPCs.
+// Start the grace period only when a foreground command needs the actor.
+async fn retry_background_scan<F>(
+    wakeup: &tokio::sync::Notify,
+    queued: bool,
+    work: F,
+) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    tokio::pin!(work);
+    if !queued {
+        tokio::select! {
+            result = &mut work => return Some(result),
+            _ = wakeup.notified() => {}
+        }
+    }
+    tokio::time::timeout(Duration::from_millis(150), work).await.ok()
+}
+
 fn timeline_reason_for_message(realtime: bool) -> &'static str {
     if realtime {
         "realtime_message"
@@ -15419,7 +15439,11 @@ impl PrivchatSdk {
                             // Reserve the next tick for progress even under steady traffic.
                             state.last_anti_entropy_at = Instant::now();
                             let scan = if deferred_scan {
-                                Some(state.run_anti_entropy_once().await)
+                                retry_background_scan(
+                                    &foreground_wakeup_actor,
+                                    lookahead.is_some() || !rx.is_empty(),
+                                    state.run_anti_entropy_once(),
+                                ).await
                             } else if lookahead.is_some() || !rx.is_empty() {
                                 None
                             } else {
@@ -22962,6 +22986,35 @@ mod tests {
             super::acknowledge_foreground_read(&wakeup).await;
             assert_eq!(run_preemptible_background(&wakeup, std::future::ready(7)).await, Some(7));
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_scan_yields_to_queued_and_arriving_rpcs() {
+        for queued in [true, false] {
+            let wakeup = tokio::sync::Notify::new();
+            let work = async {
+                if !queued {
+                    wakeup.notify_one();
+                }
+                std::future::pending::<()>().await
+            };
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                super::retry_background_scan(&wakeup, queued, work),
+            ).await.unwrap();
+            assert_eq!(result, None);
+            assert_eq!(super::retry_background_scan(&wakeup, true, std::future::ready(7)).await, Some(7));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_scan_can_finish_without_foreground_pressure() {
+        let wakeup = tokio::sync::Notify::new();
+        let work = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            7
+        };
+        assert_eq!(super::retry_background_scan(&wakeup, false, work).await, Some(7));
     }
 
     #[tokio::test(flavor = "current_thread")]
