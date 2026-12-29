@@ -8,6 +8,10 @@ homepage.workspace = true
 repository.workspace = true
 description = "Core Rust SDK for the PrivChat messaging platform"
 
+[features]
+# Off until large-account P95 and foreground latency pass on devices.
+experimental-wide-pts-heads = []
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true

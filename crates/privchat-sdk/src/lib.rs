@@ -10476,7 +10476,14 @@ impl State {
         // behind a large scan. Throughput comes from repeated ticks, not a burst.
         let fast = self.convergence_run.as_ref()
             .is_some_and(|scan| scan.run.fast_bootstrap(self.network_hint));
-        let page_size = if fast { 128 } else { 25 };
+        // Share the SQLite cap: a silently truncated page would end a clean scan early.
+        let page_size = if !fast {
+            25
+        } else if cfg!(feature = "experimental-wide-pts-heads") {
+            local_store::CHANNEL_SCAN_LIMIT
+        } else {
+            128
+        };
 
         if self.session_state != SessionState::Authenticated || !self.bootstrap_completed {
             return Ok(AntiEntropyPage::idle());
@@ -10487,7 +10494,7 @@ impl State {
         let cached = self
             .convergence_run
             .as_ref()
-            .map(|scan| scan.pending.clone())
+            .map(|scan| scan.pending[..scan.pending.len().min(128)].to_vec())
             .filter(|page| !page.is_empty());
         let from_cache = cached.is_some();
         let mut channels = match &cached {
@@ -10595,7 +10602,13 @@ impl State {
                 .await?;
         }
         if let Some(scan) = &mut self.convergence_run {
-            scan.pending = observations.split_off(plan.consumed);
+            // Only commit the verified prefix after all writes succeed. A
+            // cancelled turn leaves both the current slice and its suffix intact.
+            if from_cache {
+                scan.pending.drain(..plan.consumed);
+            } else {
+                scan.pending = observations.split_off(plan.consumed);
+            }
             if scan.pending.is_empty() {
                 scan.serial_page = false;
             }
@@ -22815,6 +22828,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn cached_large_head_page_keeps_unexamined_suffix() {
+        let (mut state, _dir) = new_seeded_state("large-head-page").await;
+        state.session_state = SessionState::Authenticated;
+        state.bootstrap_completed = true;
+        state.schedule_channel_convergence(super::ConvergenceRun::Bootstrap, 0);
+        state.convergence_run.as_mut().unwrap().pending = (1..=500)
+            .map(|id| AntiEntropyObservation {
+                key: (id, 2), local_pts: 0, server_pts: Some(0),
+            }).collect();
+        for through in [128, 256, 384, 500] {
+            let page = state.run_anti_entropy_once().await.unwrap();
+            assert!(!page.cycle_completed);
+            assert_eq!(state.load_anti_entropy_cursor().await, (through, 2));
+            assert_eq!(state.convergence_run.as_ref().unwrap().pending.len(), 500 - through as usize);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn cached_convergence_page_rechecks_foreground_progress_without_rpc() {
         let (mut state, _dir) = new_seeded_state("pending-recheck").await;
         state.session_state = SessionState::Authenticated;
@@ -22861,6 +22892,15 @@ mod tests {
                 })
                 .await
                 .unwrap();
+        }
+        let mut cursor = (0, -1);
+        for (end, count) in [(500, 500), (1000, 500), (1025, 25)] {
+            let keys = state.storage.list_channel_identifiers_after(
+                cursor.0, cursor.1, super::local_store::CHANNEL_SCAN_LIMIT,
+            ).await.unwrap();
+            assert_eq!(keys.len(), count);
+            cursor = *keys.last().unwrap();
+            assert_eq!(cursor, (end, if end % 2 == 0 { 2 } else { 1 }));
         }
         for run in [
             super::ConvergenceRun::Bootstrap,

@@ -432,6 +432,9 @@ thread_local! {
     static USER_DB_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Maximum rows returned by the channel keyset scan.
+pub(crate) const CHANNEL_SCAN_LIMIT: usize = 500;
+
 impl LocalStore {
     fn current_user_file(&self) -> PathBuf {
         self.base_dir().join("current_user")
@@ -3290,7 +3293,7 @@ impl LocalStore {
                 params![
                     after_channel_id as i64,
                     after_channel_type,
-                    limit.clamp(1, 500) as i64
+                    limit.clamp(1, CHANNEL_SCAN_LIMIT) as i64
                 ],
                 |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i32>(1)?)),
             )
