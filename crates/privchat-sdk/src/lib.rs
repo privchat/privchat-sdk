@@ -10387,51 +10387,27 @@ impl State {
                 total_applied += self.apply_difference_window(window, &scope).await?;
             }
             last_pts = response.commits.last().expect("validated non-empty page").pts;
-            self.save_resume_channel_pts(channel_id, channel_type, last_pts)
-                .await?;
             if !response.has_more {
-                break;
+                self.finish_difference(channel_id, channel_type, Some(last_pts)).await?;
+                return Ok(total_applied);
             }
+            self.save_resume_channel_pts(channel_id, channel_type, last_pts).await?;
         }
-        self.reconcile_channel_unread_after_difference(channel_id, channel_type)
-            .await?;
+        self.finish_difference(channel_id, channel_type, None).await?;
         Ok(total_applied)
     }
 
-    async fn reconcile_channel_unread_after_difference(
+    async fn finish_difference(
         &mut self,
         channel_id: u64,
         channel_type: i32,
+        checkpoint: Option<u64>,
     ) -> Result<()> {
-        // Skip presentation joins only when the persisted zero is already
-        // proven by the read cursor. Never infer a contiguous PTS from it.
-        if self.storage.covered_zero(channel_id, channel_type).await? {
-            return Ok(());
-        }
-        let Some(channel) = self.storage.get_channel_by_id(channel_id).await? else {
+        let Some((channel, exact_unread)) = self.storage
+            .difference_unread(channel_id, channel_type, checkpoint).await?
+        else {
             return Ok(());
         };
-        let keep_pts = self.storage.get_channel_extra(channel_id, channel_type)
-            .await?.map(|extra| extra.keep_pts).unwrap_or(0);
-        let max_pts = self
-            .storage
-            .max_message_pts(channel_id, channel_type)
-            .await?;
-        if max_pts == 0 {
-            return Ok(());
-        }
-        // The materialized query only matches PTS > keep_pts. If even the
-        // maximum is covered, avoid a second cursor lookup and message scan.
-        let exact_unread = if keep_pts >= max_pts {
-            0
-        } else {
-            let materialized = self.storage.count_materialized_unread(channel_id, channel_type).await?;
-            // A partial timeline is only a lower bound for unread.
-            channel.unread_count.max(materialized)
-        };
-        if channel.unread_count == exact_unread {
-            return Ok(());
-        }
         self.storage
             .upsert_channel(UpsertChannelInput {
                 channel_id: channel.channel_id,
@@ -25611,7 +25587,10 @@ mod tests {
         assert_eq!(channel.mute, 1);
         assert_eq!(channel.version, 5);
 
-        state.reconcile_channel_unread_after_difference(90001, 2).await.unwrap();
+        state.finish_difference(90001, 2, Some(42)).await.unwrap();
+        assert_eq!(state.load_resume_channel_pts(90001, 2).await, Some(42));
+        state.finish_difference(90001, 2, None).await.unwrap();
+        assert_eq!(state.load_resume_channel_pts(90001, 2).await, Some(42));
         assert_eq!(state.storage.get_channel_unread_count(90001, 2).await.unwrap(), 7);
 
         state.storage.shutdown();
@@ -26585,7 +26564,7 @@ mod tests {
         // A lost realtime push recovered through difference contributes once.
         for _ in 0..2 {
             state
-                .reconcile_channel_unread_after_difference(channel_id, channel_type)
+                .finish_difference(channel_id, channel_type, None)
                 .await
                 .unwrap();
             let unread = state.storage.get_channel_unread_count(channel_id, channel_type).await.unwrap();
