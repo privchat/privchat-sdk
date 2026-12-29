@@ -67,6 +67,9 @@ pub(super) enum Work {
     Pending,
     Receipt,
     Rpc,
+    Cleanup,
+    AntiEntropy,
+    Outbox,
 }
 const WINDOW: usize = 128;
 
@@ -89,8 +92,8 @@ impl History {
         self.0.push_back((work, start, end));
     }
 
-    fn overlap(&self, queued: Instant, now: Instant) -> [Duration; 11] {
-        let mut totals = [Duration::ZERO; 11];
+    fn overlap(&self, queued: Instant, now: Instant) -> [Duration; 14] {
+        let mut totals = [Duration::ZERO; 14];
         let mut remaining = now.saturating_duration_since(queued);
         for &(work, start, end) in self.0.iter().rev() {
             if end <= queued {
@@ -101,7 +104,7 @@ impl History {
             remaining = remaining.saturating_sub(elapsed);
         }
         // Includes scheduling, uninstrumented time and evicted intervals.
-        totals[10] = remaining;
+        totals[13] = remaining;
         totals
     }
 
@@ -110,10 +113,10 @@ impl History {
         if now.saturating_duration_since(queued) < Duration::from_millis(100) {
             return;
         }
-        let [inbound, repair, health, sync, reconnect, command, timeline, pending, receipt, rpc, other] =
+        let [inbound, repair, health, sync, reconnect, command, timeline, pending, receipt, rpc, cleanup, anti_entropy, outbox, other] =
             self.overlap(queued, now).map(|d| d.as_micros());
         eprintln!(
-            "timeline_wait {} {inbound} {repair} {health} {sync} {reconnect} {command} {other} {timeline} {pending} {receipt} {rpc}",
+            "timeline_wait {} {inbound} {repair} {health} {sync} {reconnect} {command} {other} {timeline} {pending} {receipt} {rpc} {cleanup} {anti_entropy} {outbox}",
             if head { "head" } else { "submit" }
         );
     }
@@ -146,6 +149,13 @@ impl Drop for Step {
 }
 
 impl Interval<'_> {
+    pub(super) fn switch(&mut self, next: Work) {
+        let now = Instant::now();
+        self.history.record(self.work, self.start, now);
+        self.start = now;
+        self.work = next;
+    }
+
     fn merge(&mut self, steps: History) {
         for (work, start, end) in steps.0 {
             if self.start < start {
@@ -218,7 +228,7 @@ mod tests {
         frame.merge(steps);
         assert_eq!(
             frame.history.overlap(at(15), at(30)).map(|d| d.as_millis()),
-            [4, 0, 0, 0, 0, 0, 5, 0, 0, 6, 0]
+            [4, 0, 0, 0, 0, 0, 5, 0, 0, 6, 0, 0, 0, 0]
         );
     }
 
@@ -232,9 +242,33 @@ mod tests {
         history.record(Work::Health, at(80), at(120));
         assert_eq!(
             history.overlap(at(50), at(110)).map(|d| d.as_millis()),
-            [20, 0, 30, 0, 0, 0, 0, 0, 0, 0, 10]
+            [20, 0, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]
         );
     }
+    #[test]
+    fn health_phases_partition_the_wait_without_double_counting() {
+        let mut history = History::default();
+        let start = Instant::now();
+        {
+            let mut span = history.start(Work::Health);
+            for work in [Work::Cleanup, Work::AntiEntropy, Work::Outbox, Work::Health] {
+                span.switch(work);
+            }
+        }
+        let end = Instant::now();
+        assert_eq!(history.0.len(), 5);
+        for (i, item) in history.0.iter().enumerate() {
+            assert_eq!(item.0 as usize, [2, 10, 11, 12, 2][i]);
+            if i > 0 {
+                assert_eq!(history.0[i - 1].2, item.1);
+            }
+        }
+        assert_eq!(
+            history.overlap(start, end).into_iter().sum::<Duration>(),
+            end - start
+        );
+    }
+
     #[test]
     fn evicted_work_stays_unattributed() {
         let mut history = History::default();
@@ -246,7 +280,7 @@ mod tests {
         assert_eq!(history.0.len(), WINDOW);
         assert_eq!(
             history.overlap(start, at(150)).map(|d| d.as_millis()),
-            [0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 22]
+            [0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22]
         );
     }
 }

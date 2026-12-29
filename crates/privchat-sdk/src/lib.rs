@@ -15388,7 +15388,7 @@ impl PrivchatSdk {
                         }
                     }
                     _ = health_tick.tick(), if health_tick_enabled => {
-                        let _span = work_history.as_mut().map(|h| h.start(Work::Health));
+                        let mut span = work_history.as_mut().map(|h| h.start(Work::Health));
                         if state.session_state == SessionState::Shutdown {
                             continue;
                         }
@@ -15440,8 +15440,10 @@ impl PrivchatSdk {
                             health_probe::schedule(&mut probes, state.session_epoch, state.transport.as_ref());
                         }
 
+                        if let Some(span) = &mut span { span.switch(Work::Cleanup); }
                         let _ = state.cleanup_tmp_dirs_if_needed().await;
 
+                        if let Some(span) = &mut span { span.switch(Work::Health); }
                         if state.session_state == SessionState::Authenticated
                             && state.bootstrap_completed
                             && state.convergence_run.is_none()
@@ -15451,6 +15453,7 @@ impl PrivchatSdk {
                             // Let foreground commands interrupt an idempotent scan once.
                             // Reserve the next tick for progress even under steady traffic.
                             state.last_anti_entropy_at = Instant::now();
+                            if let Some(span) = &mut span { span.switch(Work::AntiEntropy); }
                             let scan = if deferred_scan {
                                 retry_background_scan(
                                     &foreground_wakeup_actor,
@@ -15464,6 +15467,7 @@ impl PrivchatSdk {
                                     &foreground_wakeup_actor, state.run_anti_entropy_once(),
                                 ).await
                             };
+                            if let Some(span) = &mut span { span.switch(Work::Health); }
                             deferred_scan = scan.is_none();
                             if let Some(Err(err)) = scan {
                                 tracing::warn!(error = %err, "anti-entropy pass failed");
@@ -15471,7 +15475,9 @@ impl PrivchatSdk {
                         }
 
                         if state.should_process_outbound_queue() {
+                            if let Some(span) = &mut span { span.switch(Work::Outbox); }
                             let _ = state.drain_outbound_queues().await;
+                            if let Some(span) = &mut span { span.switch(Work::Health); }
                         }
                         for event in state.take_pending_events() {
                             emit_sequenced_event(
