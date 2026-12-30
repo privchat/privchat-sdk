@@ -180,13 +180,42 @@ pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
     Ok(())
 }
 
+async fn enqueue(
+    sdk: &PrivchatSdk,
+    channel_id: u64,
+    user_id: u64,
+    content: String,
+) -> BoxResult<u64> {
+    let kind = i32::from(DIRECT_SYNC_CHANNEL_TYPE);
+    sdk.create_local_message_queued(
+        privchat_sdk::NewMessage {
+            channel_id,
+            channel_type: kind,
+            from_uid: user_id,
+            message_type: 0,
+            content,
+            searchable_word: String::new(),
+            setting: 0,
+            extra: String::new(),
+            mime_type: None,
+            media_downloaded: false,
+            thumb_status: 0,
+        },
+        None,
+        "message",
+        Vec::new(),
+        None,
+    )
+    .await
+    .map_err(Into::into)
+}
+
 pub async fn child(mode: &str) -> BoxResult<()> {
     let dir = PathBuf::from(
         std::env::var_os("PRIVCHAT_RESTART_FAULT_DIR")
             .ok_or_else(|| std::io::Error::other("missing isolated fault directory"))?,
     );
     let f: Fixture = serde_json::from_slice(&std::fs::read(dir.join("fixture"))?)?;
-    let kind = i32::from(DIRECT_SYNC_CHANNEL_TYPE);
     let endpoint = if mode == "send" {
         port("PRIVCHAT_FAULT_PROXY_PORT")?
     } else if mode == "recover" {
@@ -217,29 +246,33 @@ pub async fn child(mode: &str) -> BoxResult<()> {
     sdk.run_bootstrap_sync().await?;
 
     if mode == "send" {
-        signal(&dir, "sender-ready", "")?;
-        await_marker(&dir, "enqueue").await?;
-        let id = sdk
-            .create_local_message_queued(
-                privchat_sdk::NewMessage {
-                    channel_id: f.channel_id,
-                    channel_type: kind,
-                    from_uid: f.user_id,
-                    message_type: 0,
-                    content: f.tag,
-                    searchable_word: String::new(),
-                    setting: 0,
-                    extra: String::new(),
-                    mime_type: None,
-                    media_downloaded: false,
-                    thumb_status: 0,
-                },
-                None,
-                "message",
-                Vec::new(),
-                None,
+        if dir.join("probe-notices").is_file() {
+            let local = enqueue(
+                &sdk,
+                f.channel_id,
+                f.user_id,
+                f.tag.replacen("restart-ack-", "notice-ack-", 1),
             )
             .await?;
+            let server = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(row) = sdk.get_message_by_id(local).await? {
+                        if let Some(server) = row.server_message_id {
+                            if row.status == 2 && !row.delivered {
+                                break Ok::<_, crate::BoxError>(server);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await??;
+            signal(&dir, "notice-message", format!("{local}|{server}"))?;
+            await_marker(&dir, "notice-held").await?;
+        }
+        signal(&dir, "sender-ready", "")?;
+        await_marker(&dir, "enqueue").await?;
+        let id = enqueue(&sdk, f.channel_id, f.user_id, f.tag).await?;
         signal(&dir, "local-row", id.to_string())?;
         await_marker(&dir, "commit-confirmed").await?;
         // The test intentionally blackholes the ACK. Queueing this audit
@@ -345,7 +378,44 @@ pub async fn child(mode: &str) -> BoxResult<()> {
                 )
                 .into());
             }
+            let mut events = sdk.subscribe_events();
             signal(&dir, "cross-gate-retry", format!("{server_id}|{pts}"))?;
+            if dir.join("probe-notices").is_file() {
+                let expected = await_marker(&dir, "notice-message").await?;
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        if let privchat_sdk::SdkEvent::MessageDelivered {
+                            channel_id,
+                            message_id,
+                            server_message_id,
+                            delivered_at,
+                            ..
+                        } = events.recv().await?
+                        {
+                            if channel_id == f.channel_id
+                                && format!("{message_id}|{server_message_id}") == expected
+                            {
+                                let stored = sdk.get_message_by_id(message_id).await?;
+                                if !stored.is_some_and(|m| {
+                                    m.delivered && m.server_message_id == Some(server_message_id)
+                                }) {
+                                    return Err(std::io::Error::other(
+                                        "missing local delivery transition",
+                                    )
+                                    .into());
+                                }
+                                signal(
+                                    &dir,
+                                    "notice-received",
+                                    format!("{expected}|{delivered_at}"),
+                                )?;
+                                return Ok::<_, crate::BoxError>(());
+                            }
+                        }
+                    }
+                })
+                .await??;
+            }
         }
         sdk.shutdown().await;
         signal(&dir, "sender-recovered", server_id.to_string())?;
