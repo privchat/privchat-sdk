@@ -144,7 +144,22 @@ async fn main() -> BoxResult<()> {
     let upload_url = token["upload_url"]
         .as_str()
         .ok_or("token response missing upload_url")?;
-    let base = upload_base(upload_url);
+    // The isolated server fixture advertises two reserved .invalid origins.
+    // Only those origins may map to local File listeners on the test host.
+    let base = if let Some(raw) = std::env::var_os("PRIVCHAT_TEST_FILE_PORTS") {
+        if host != "127.0.0.1" || transport != "proxy_offset_v1" {
+            return Err("File fixture requires loopback and proxy_offset_v1".into());
+        }
+        let ports: [u16; 2] = serde_json::from_str(raw.to_str().ok_or("invalid ports")?)?;
+        let port = match upload_url {
+            "https://one.invalid/api/app/files" => ports[0],
+            "https://two.invalid/api/app/files" => ports[1],
+            _ => return Err("unexpected File owner URL".into()),
+        };
+        format!("http://127.0.0.1:{port}/api/app/files")
+    } else {
+        upload_base(upload_url)
+    };
 
     // ---------------------------------------------------------------- 场景 3
     if transport == "s3_multipart_v1" {
@@ -251,6 +266,7 @@ async fn main() -> BoxResult<()> {
     );
 
     sdk.disconnect().await?;
+    println!("PASS chunked upload resume metadata and dedup file_id={file_id}");
     println!("\n✅ 分片真链路全部通过");
     Ok(())
 }
