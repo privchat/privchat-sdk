@@ -244,3 +244,7 @@ SDK 使用 `SdkError` 枚举统一错误类型，FFI 层包装为 `PrivchatFfiEr
 - [架构规范](docs/architecture-spec.md) — Actor 模型 / local-first / FFI 约束
 - [公开 API v2](docs/public-api-v2.md) — SDK 公开 API 与调用流程
 - [同步恢复规范](../privchat-docs/spec/03-protocol-sdk/SDK_SYNC_RESUME_SPEC.md) — 基于实体版本和频道 `pts` 的重连恢复同步
+
+### MsgTrans 2.1
+
+同级 msgtrans 使用 `bc3f58e` 或兼容的 2.1 版本。线协议 v1 的固定头和 FlatBuffers 正文之间可携带独立的 metadata 字节。常规客户端请求默认留空，认证和业务字段继续使用既有消息结构。Gate 来源、租约和转发上下文仅供可信服务链路使用。运行 `cargo test --locked -p privchat-sdk --test msgtrans_metadata` 验证。

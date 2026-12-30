@@ -257,3 +257,12 @@ stores; it does not link an OpenSSL library.
 
 The Rust SDK inherits the compiler/runtime pair from the sibling
 `privchat-protocol` repository. See its protocol README for the pinned `flatc`.
+
+### MsgTrans 2.1
+
+Use sibling `msgtrans` revision `bc3f58e` or a compatible 2.1 checkout.
+Transport metadata is opaque context between the fixed v1 header and the
+FlatBuffers payload. Normal client requests leave it empty. Auth credentials
+and application fields stay in the protocol body. Gate forwarding metadata
+is reserved for trusted service links. Run
+`cargo test --locked -p privchat-sdk --test msgtrans_metadata`.
