@@ -4099,23 +4099,37 @@ struct ResumeRunStats {
 // A new authenticated run must visit the prefix even when the periodic
 // repair cursor was persisted halfway through an earlier session.
 struct ConvergenceScan {
-    // Once a speculative read fails, finish this cached page serially.
+    // After a speculative failure, stay serial until the next window boundary.
     serial_page: bool,
     run: ConvergenceRun,
-    // Only the unconsumed suffix of one batch. Never advance it before
+    look_ahead: bool,
+    // Only the unconsumed suffix of a bounded head window. Never advance it before
     // difference application succeeds: foreground work can cancel a slice.
     pending: Vec<AntiEntropyObservation>,
     cursor: (u64, i32),
 }
 
 impl ConvergenceScan {
+    // Take the flag before any await: cancellation or RPC failure drains
+    // verified heads first and retries at the last committed cursor.
+    fn next_head(&mut self, fast: bool) -> Option<(u64, i32)> {
+        if std::mem::take(&mut self.look_ahead) && fast {
+            return self.pending.last().map(|row| row.key);
+        }
+        None
+    }
+
     fn defer_after_badges(
         &mut self,
         observations: Vec<AntiEntropyObservation>,
         plan: &AntiEntropyPlan,
     ) -> AntiEntropyPage {
-        debug_assert!(self.pending.is_empty());
-        self.pending = observations;
+        // Front-load covered badge notifications before replaying timelines.
+        // Cap at nine default batches, retaining one RPC per actor turn.
+        self.look_ahead = observations.len() == 128
+            && self.pending.len() + observations.len() < 1152
+            && (!self.pending.is_empty() || plan.deferred > 0);
+        self.pending.extend(observations);
         AntiEntropyPage {
             stale_found: plan.stale_found,
             deferred: plan.stale_found,
@@ -4139,6 +4153,11 @@ impl ConvergenceRun {
     fn initial_delay_ms(&self, network: NetworkHint) -> i64 {
         if self.fast_bootstrap(network) { 750 } else { 5_000 }
     }
+}
+
+fn defer_history_sweep(kind: Option<SyncRunKind>, phase: sync_coordinator::Convergence) -> bool {
+    use sync_coordinator::Convergence::{Repairing, Scanning};
+    kind == Some(SyncRunKind::Bootstrap) && matches!(phase, Scanning | Repairing)
 }
 
 // Limit the start rate of successive cached repairs. Time in the network and
@@ -10528,12 +10547,17 @@ impl State {
         if self.session_state != SessionState::Authenticated || !self.bootstrap_completed {
             return Ok(AntiEntropyPage::idle());
         }
-        let (after_channel_id, after_channel_type) = self.load_anti_entropy_cursor().await;
+        let next_head = self.convergence_run.as_mut().and_then(|scan| scan.next_head(fast));
+        let (after_channel_id, after_channel_type) = match next_head {
+            Some(key) => key,
+            None => self.load_anti_entropy_cursor().await,
+        };
         // 从头开始扫的这一轮，是否已经走完一整圈
         let mut cycle_completed = false;
         let cached = self
             .convergence_run
             .as_ref()
+            .filter(|_| next_head.is_none())
             .map(|scan| scan.pending[..scan.pending.len().min(128)].to_vec())
             .filter(|page| !page.is_empty());
         let from_cache = cached.is_some();
@@ -10543,6 +10567,9 @@ impl State {
                 .list_channel_identifiers_after(after_channel_id, after_channel_type, page_size)
                 .await?,
         };
+        if channels.is_empty() && next_head.is_some() {
+            return Ok(AntiEntropyPage::idle());
+        }
         if channels.is_empty() && after_channel_id != 0 && self.convergence_run.is_none() {
             // 游标走到末尾又绕回开头 = 完整扫过一圈
             cycle_completed = true;
@@ -10587,14 +10614,14 @@ impl State {
         let plan = bootstrap_repair_plan(&observations, budget);
         if fast && !from_cache {
             let changed = self.storage.clear_bootstrap_badges(observations.clone()).await?;
-            if !changed.is_empty() {
+            if next_head.is_some() || !changed.is_empty() {
                 for (id, kind) in changed {
                     self.notify_reconciled_badge(id, kind);
                 }
                 // Yield to list readers before advancing any of these timelines.
                 // No cursor was consumed. The next tick revalidates local progress
                 // against these same heads without issuing another batch RPC.
-                if !plan.repair.is_empty() {
+                if next_head.is_some() || !plan.repair.is_empty() {
                     if let Some(scan) = &mut self.convergence_run {
                         return Ok(scan.defer_after_badges(observations, &plan));
                     }
@@ -10665,7 +10692,7 @@ impl State {
             } else {
                 scan.pending = observations.split_off(plan.consumed);
             }
-            if scan.pending.is_empty() {
+            if scan.pending.len() % 128 == 0 {
                 scan.serial_page = false;
             }
         }
@@ -10851,6 +10878,7 @@ impl State {
         let grace_ms = run.initial_delay_ms(self.network_hint);
         self.convergence_run = Some(ConvergenceScan {
             serial_page: false,
+            look_ahead: false,
             run,
             pending: Vec::new(),
             cursor: (0, -1),
@@ -15332,7 +15360,7 @@ impl PrivchatSdk {
                         // hasn't already won this tick.
                         if state.network_hint == NetworkHint::Cellular {
                             convergence_tick.reset_after(Duration::from_millis(300));
-                        } else if state.convergence_run.as_ref().is_some_and(|scan| scan.pending.is_empty()) {
+                        } else if state.convergence_run.as_ref().is_some_and(|scan| scan.pending.is_empty() || scan.look_ahead) {
                             // Rate-limit new PTS queries. Drain cached work in shorter, interruptible slices.
                             convergence_tick.reset_after(Duration::from_millis(100));
                         }
@@ -20521,6 +20549,28 @@ impl PrivchatSdk {
             if channels.is_empty() {
                 break;
             }
+            // The bulk sweep and PTS repair otherwise re-fetch the same cold
+            // timelines and repeatedly invalidate the list. Only hold large
+            // sweeps, never open_conversation, resume or a stalled repair.
+            if offset == 0 && channels.len() >= 128 && max_channels == 0 {
+                let owner = self.session_snapshot().await?.map(|session| session.user_id);
+                let until = tokio::time::Instant::now() + Duration::from_secs(90);
+                while tokio::time::Instant::now() < until {
+                    let state = self.sync_state().await?;
+                    if !defer_history_sweep(state.run_kind, state.convergence) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    if self.shutting_down.load(Ordering::Acquire) {
+                        report.cancelled = true;
+                        return Ok(report);
+                    }
+                }
+                if self.session_snapshot().await?.map(|session| session.user_id) != owner {
+                    report.cancelled = true;
+                    return Ok(report);
+                }
+            }
             offset += channels.len();
 
             for channel in channels {
@@ -22929,9 +22979,41 @@ mod tests {
     }
 
     #[test]
+    fn history_sweep_only_yields_to_active_bootstrap() {
+        use crate::sync_coordinator::Convergence::*;
+        for phase in [Idle, Scanning, Repairing, BackingOff, Converged] {
+            assert_eq!(super::defer_history_sweep(Some(SyncRunKind::Bootstrap), phase),
+                matches!(phase, Scanning | Repairing));
+            assert!(!super::defer_history_sweep(Some(SyncRunKind::Resume), phase));
+            assert!(!super::defer_history_sweep(None, phase));
+        }
+    }
+
+    #[test]
+    fn head_window_is_bounded_and_cancellation_resumes_the_verified_prefix() {
+        let mut scan = super::ConvergenceScan {
+            run: super::ConvergenceRun::Bootstrap,
+            pending: Vec::new(), serial_page: false, look_ahead: false, cursor: (0, -1),
+        };
+        for batch in 0..9 {
+            let rows = (1..=128).map(|i| AntiEntropyObservation {
+                key: (128 * batch + i, 2), local_pts: 0, server_pts: Some(2),
+            }).collect::<Vec<_>>();
+            let plan = super::bootstrap_repair_plan(&rows, 1);
+            assert!(!scan.defer_after_badges(rows, &plan).is_converged());
+            assert_eq!(scan.next_head(true), (batch < 8).then_some((128 * (batch + 1), 2)));
+            assert_eq!(scan.next_head(true), None);
+            assert_eq!(scan.cursor, (0, -1));
+        }
+        assert_eq!(scan.pending.len(), 1152);
+        assert_eq!(scan.pending[0].key, (1, 2));
+    }
+
+    #[test]
     fn covered_badges_yield_without_claiming_repair_or_consuming_cursor() {
         let mut scan = super::ConvergenceScan {
             serial_page: false,
+            look_ahead: false,
             run: super::ConvergenceRun::Bootstrap,
             pending: Vec::new(),
             cursor: (44, 2),
