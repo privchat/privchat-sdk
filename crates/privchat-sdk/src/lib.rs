@@ -6816,12 +6816,24 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     async fn apply_sync_entities(
         &mut self,
         entity_type: &str,
         scope: Option<&str>,
         items: &[privchat_protocol::rpc::sync::SyncEntityItem],
         bump_unread_on_incoming: bool,
+    ) -> Result<Vec<SdkEvent>> {
+        self.apply_entities_with_receipts(entity_type, scope, items, bump_unread_on_incoming, &mut Vec::new()).await
+    }
+
+    async fn apply_entities_with_receipts(
+        &mut self,
+        entity_type: &str,
+        scope: Option<&str>,
+        items: &[privchat_protocol::rpc::sync::SyncEntityItem],
+        bump_unread_on_incoming: bool,
+        receipts: &mut Vec<timeline_batch::Receipt>,
     ) -> Result<Vec<SdkEvent>> {
         let _ = self.current_uid.clone().ok_or_else(|| {
             Error::InvalidState("current user is not set; login/authenticate required".to_string())
@@ -7639,8 +7651,15 @@ impl State {
                         continue;
                     }
                     let timing = actor_timing::step(actor_timing::Work::Timeline);
-                    let results = self.storage.apply_timeline_batch(inputs).await?;
-                    if timing.is_some() && results.len() > 1 {
+                    let suffix = receipts.iter().map(|&(_, _, id, at)| (id, at)).collect();
+                    let (results, delivered) = self.storage.apply_timeline_batch(inputs, suffix).await?;
+                    if !delivered.is_empty() {
+                        if timing.is_some() {
+                            eprintln!("timeline_receipt_batch {} {}", results.len(), delivered.len());
+                        }
+                        self.emit_delivery_receipts(receipts, delivered);
+                        receipts.clear();
+                    } else if timing.is_some() && results.len() > 1 {
                         eprintln!("timeline_batch {}", results.len());
                     }
                     drop(timing);
@@ -9456,7 +9475,7 @@ impl State {
             since_version = response.next_version;
         };
 
-        let (applied, entity_events) = self.apply_pending_receive_batches(false).await?;
+        let (applied, entity_events) = self.apply_pending_receive_batches(false, &mut Vec::new()).await?;
         if persist_cursor {
             self.save_sync_next_version(
                 &entity_type_for_apply,
@@ -10822,6 +10841,18 @@ impl State {
         items: Vec<SyncEntityItem>,
         bump_unread_on_incoming: bool,
     ) -> Result<usize> {
+        self.enqueue_with_receipts(entity_type, scope, items, bump_unread_on_incoming, Vec::new()).await
+    }
+
+    async fn enqueue_with_receipts(
+        &mut self,
+        entity_type: String,
+        scope: Option<String>,
+        items: Vec<SyncEntityItem>,
+        bump_unread_on_incoming: bool,
+        mut receipts: Vec<timeline_batch::Receipt>,
+    ) -> Result<usize> {
+        let no_backlog = self.receive_pipeline.is_empty();
         self.last_sync_entity_events.clear();
         let stats = self
             .receive_pipeline
@@ -10829,9 +10860,16 @@ impl State {
         self.last_sync_queued = stats.queued_items;
         self.last_sync_dropped_duplicates = stats.dropped_duplicates;
 
-        let (applied, entity_events) = self
-            .apply_pending_receive_batches(bump_unread_on_incoming)
-            .await?;
+        // Only a fresh, bounded live text batch may consume its receipt suffix.
+        let result = if no_backlog && stats.queued_items > 0 {
+            self.apply_pending_receive_batches(bump_unread_on_incoming, &mut receipts).await
+        } else {
+            self.apply_pending_receive_batches(bump_unread_on_incoming, &mut Vec::new()).await
+        };
+        if !receipts.is_empty() {
+            self.apply_delivery_receipts(&receipts).await;
+        }
+        let (applied, entity_events) = result?;
         self.invalidate_cache_for_events(&entity_events);
         self.last_sync_entity_events = entity_events;
         Ok(applied)
@@ -10840,17 +10878,19 @@ impl State {
     async fn apply_pending_receive_batches(
         &mut self,
         bump_unread_on_incoming: bool,
+        receipts: &mut Vec<timeline_batch::Receipt>,
     ) -> Result<(usize, Vec<SdkEvent>)> {
         let mut applied = 0usize;
         let mut entity_events: Vec<SdkEvent> = Vec::new();
         while let Some(batch) = self.receive_pipeline.pop_batch() {
             let count = batch.items.len();
             match self
-                .apply_sync_entities(
+                .apply_entities_with_receipts(
                     &batch.entity_type,
                     batch.scope.as_deref(),
                     &batch.items,
                     bump_unread_on_incoming,
+                    receipts,
                 )
                 .await
             {

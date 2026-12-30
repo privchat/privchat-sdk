@@ -1996,7 +1996,13 @@ impl LocalStore {
     pub(crate) fn apply_timeline_batch(
         &self, uid: &str, rows: &[(UpsertRemoteMessageInput, bool)],
     ) -> Result<Vec<TimelineApply>> {
-        if rows.is_empty() || rows.len() > crate::timeline_batch::LIMIT {
+        self.apply_timeline_with_receipts(uid, rows, &[]).map(|(messages, _)| messages)
+    }
+
+    pub(crate) fn apply_timeline_with_receipts(
+        &self, uid: &str, rows: &[(UpsertRemoteMessageInput, bool)], receipts: &[(u64, u64)],
+    ) -> Result<(Vec<TimelineApply>, Vec<Option<u64>>)> {
+        if rows.is_empty() || rows.len() + receipts.len() > crate::timeline_batch::LIMIT {
             return Err(Error::InvalidState("invalid timeline batch size".into()));
         }
         let mut conn = self.conn_for_user(uid)?;
@@ -2007,8 +2013,12 @@ impl LocalStore {
         for (input, may_bump) in rows {
             results.push(Self::apply_timeline_row(&tx, current, input, *may_bump)?);
         }
+        let mut delivered = Vec::with_capacity(receipts.len());
+        for &(id, at) in receipts {
+            delivered.push(Self::mark_delivery_row(&tx, id, at)?);
+        }
         tx.commit().map_err(|e| Error::Storage(format!("commit timeline apply: {e}")))?;
-        Ok(results)
+        Ok((results, delivered))
     }
 
     // Cache SQL per account connection. Each call still binds its own inputs
@@ -5758,9 +5768,8 @@ impl LocalStore {
         conn: &Connection, server_message_id: u64, delivered_at: u64,
     ) -> Result<Option<u64>> {
         // Resolve local message_id from server_message_id
-        let message_row: Option<(i64, i64, i32)> = conn
-            .query_row(
-                "SELECT id, channel_id, channel_type FROM message WHERE server_message_id = ?1 LIMIT 1",
+        let message_row: Option<(i64, i64, i32)> = Self::timeline_statement(conn,
+                "SELECT id, channel_id, channel_type FROM message WHERE server_message_id = ?1 LIMIT 1")?.query_row(
                 params![server_message_id as i64],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -5770,8 +5779,7 @@ impl LocalStore {
             return Ok(None);
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let updated = conn
-            .execute(
+        let updated = Self::timeline_statement(conn,
                 "INSERT INTO message_extra (
                     message_id, channel_id, channel_type, delivered, delivered_at, extra_version
                  ) VALUES (?1, ?2, ?3, 1, ?4, ?5)
@@ -5779,7 +5787,7 @@ impl LocalStore {
                     delivered = 1,
                     delivered_at = excluded.delivered_at,
                     extra_version = excluded.extra_version
-                 WHERE message_extra.delivered = 0",
+                 WHERE message_extra.delivered = 0")?.execute(
                 params![
                     message_id,
                     channel_id,
@@ -8426,7 +8434,17 @@ mod tests {
         assert_eq!(conn.query_row("SELECT count(*) FROM message", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
         conn.execute_batch("DROP TRIGGER reject_late").unwrap();
         drop(conn);
-        let first = store.apply_timeline_batch(uid, &batch).unwrap();
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON message_extra
+             WHEN NEW.delivered_at=777 BEGIN SELECT RAISE(ABORT,'reject receipt'); END;"
+        ).unwrap();
+        assert!(store.apply_timeline_with_receipts(uid, &batch, &[(11, 20), (12, 777)]).is_err());
+        assert!(store.get_channel_by_id(uid, 444).unwrap().is_none());
+        assert!(store.apply_timeline_with_receipts(uid, &batch, &[(11, 20); 14]).is_err());
+        let (first, delivered) = store.apply_timeline_with_receipts(
+            uid, &batch, &[(11, 20), (11, 21), (12, 22)],
+        ).unwrap();
+        assert!(matches!(&delivered[..], [Some(_), None, Some(_)]));
         assert!(first.iter().all(|r| r.message.inserted_new));
         let replay = store.apply_timeline_batch(uid, &batch).unwrap();
         assert!(replay.iter().all(|r| !r.message.inserted_new));

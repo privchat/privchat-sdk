@@ -5,7 +5,7 @@ use super::*;
 pub(super) const LIMIT: usize = 16;
 const FRAME_BYTES: usize = 256 * 1024;
 
-type Receipt = (u64, i32, u64, u64);
+pub(super) type Receipt = (u64, i32, u64, u64);
 
 enum Item {
     Text(PushMessageRequest),
@@ -72,21 +72,26 @@ impl State {
                 Err(_) => continue,
             };
             drop(timing);
-            for (&(channel_id, channel_type, server_message_id, delivered_at), id) in
-                chunk.iter().zip(ids)
-            {
-                let Some(message_id) = id else { continue };
-                self.pending_events.push(SdkEvent::MessageDelivered {
-                    channel_id,
-                    channel_type,
-                    message_id,
-                    server_message_id,
-                    delivered_at,
-                });
-                if inbound_logs_enabled() {
-                    eprintln!("[SDK.delivered] message_delivered: channel_id={} message_id={} server_message_id={} delivered_at={}",
+            self.emit_delivery_receipts(chunk, ids);
+        }
+    }
+
+    pub(super) fn emit_delivery_receipts(&mut self, chunk: &[Receipt], ids: Vec<Option<u64>>) {
+        debug_assert_eq!(chunk.len(), ids.len());
+        for (&(channel_id, channel_type, server_message_id, delivered_at), id) in
+            chunk.iter().zip(ids)
+        {
+            let Some(message_id) = id else { continue };
+            self.pending_events.push(SdkEvent::MessageDelivered {
+                channel_id,
+                channel_type,
+                message_id,
+                server_message_id,
+                delivered_at,
+            });
+            if inbound_logs_enabled() {
+                eprintln!("[SDK.delivered] message_delivered: channel_id={} message_id={} server_message_id={} delivered_at={}",
                         channel_id,message_id,server_message_id,delivered_at);
-                }
             }
         }
     }
@@ -141,13 +146,17 @@ impl State {
                 if *e == epoch && *b == biz_type && frame.len() <= FRAME_BYTES - bytes {
                     match classify(frame) {
                         Some(Item::Text(push))
-                            if key == Some((push.channel_id, push.channel_type)) =>
+                            if receipts.is_empty()
+                                && key == Some((push.channel_id, push.channel_type)) =>
                         {
                             bytes += frame.len();
                             items.push(Self::push_message_to_sync_item(push));
                             continue;
                         }
-                        Some(Item::Delivered(r)) if key.is_none() => {
+                        Some(Item::Delivered(r))
+                            if key.is_none()
+                                || key.map(|(id, ty)| (id, i32::from(ty))) == Some((r.0, r.1)) =>
+                        {
                             bytes += frame.len();
                             receipts.push(r);
                             continue;
@@ -159,11 +168,11 @@ impl State {
             *pending = Some(cmd);
             break;
         }
-        if !receipts.is_empty() {
+        if items.is_empty() {
             self.apply_delivery_receipts(&receipts).await;
             return Ok(0);
         }
-        self.enqueue_and_apply_sync_items("message".to_string(), None, items, true)
+        self.enqueue_with_receipts("message".to_string(), None, items, true, receipts)
             .await
     }
 }
@@ -171,6 +180,78 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn text_then_receipts_stop_before_next_text_and_dedupe_replay() {
+        let (mut state, dir) = crate::tests::new_seeded_state("mixed-receipts").await;
+        state.session_state = SessionState::Authenticated;
+        let epoch = state.inbound_epoch;
+        let biz_type = MessageType::PushMessageRequest as u8;
+        let frame = |id: u64, delivered: bool| {
+            let (kind, payload) = if delivered {
+                let receipt =
+                    privchat_protocol::notification::MessageDeliveryReceiptNotification::new(
+                        101, 2, id, 20, 77,
+                    );
+                (
+                    ContentMessageType::System,
+                    serde_json::to_vec(&receipt).unwrap(),
+                )
+            } else {
+                (ContentMessageType::Text, br#"{"content":"hello"}"#.to_vec())
+            };
+            privchat_protocol::encode_message(&PushMessageRequest {
+                server_message_id: id,
+                message_seq: id as u32,
+                channel_id: 101,
+                channel_type: 2,
+                from_uid: 20001,
+                message_type: kind.as_u32(),
+                payload,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        for expected in [1, 0] {
+            let (tx, mut rx) = mpsc::channel(4);
+            for data in [frame(81, true), frame(81, true), frame(82, false)] {
+                tx.try_send(Command::InboundFrame {
+                    epoch,
+                    biz_type,
+                    data,
+                })
+                .ok()
+                .unwrap();
+            }
+            let mut pending = None;
+            assert_eq!(
+                state
+                    .queued_inbound(epoch, biz_type, frame(81, false), &mut pending, &mut rx)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert!(
+                matches!(pending, Some(Command::InboundFrame { data, .. }) if data == frame(82, false))
+            );
+            assert_eq!(
+                state
+                    .pending_events
+                    .iter()
+                    .filter(|e| matches!(
+                        e,
+                        SdkEvent::MessageDelivered {
+                            server_message_id: 81,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn adjacent_receipts_emit_committed_first_ack_in_order_before_disconnect() {

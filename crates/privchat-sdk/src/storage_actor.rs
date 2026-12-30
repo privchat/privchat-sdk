@@ -18,6 +18,8 @@
 use std::sync::mpsc;
 use std::thread;
 
+type TimelineResult = (Vec<(UpsertRemoteMessageInput, TimelineApply)>, Vec<Option<u64>>);
+
 use tokio::sync::oneshot;
 
 use crate::local_store::{LocalAccountEntry, LocalStore, StoragePaths, TimelineApply, UserAvatarCacheRow};
@@ -102,7 +104,8 @@ enum StorageCmd {
     },
     ApplyTimelineBatch {
         rows: Vec<(UpsertRemoteMessageInput, bool)>,
-        resp: oneshot::Sender<Result<Vec<(UpsertRemoteMessageInput, TimelineApply)>>>,
+        receipts: Vec<(u64, u64)>,
+        resp: oneshot::Sender<Result<TimelineResult>>,
     },
     UpsertRemoteMessageWithResult {
         input: UpsertRemoteMessageInput,
@@ -819,9 +822,10 @@ impl StorageHandle {
     pub(crate) async fn apply_timeline_batch(
         &self,
         rows: Vec<(UpsertRemoteMessageInput, bool)>,
-    ) -> Result<Vec<(UpsertRemoteMessageInput, TimelineApply)>> {
+        receipts: Vec<(u64, u64)>,
+    ) -> Result<TimelineResult> {
         let (resp, rx) = oneshot::channel();
-        self.tx.send(StorageCmd::ApplyTimelineBatch { rows, resp })
+        self.tx.send(StorageCmd::ApplyTimelineBatch { rows, receipts, resp })
             .map_err(|_| Error::ActorClosed)?;
         rx.await.map_err(|_| Error::ActorClosed)?
     }
@@ -2330,10 +2334,17 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::GetMessageById { message_id, resp } => {
             with_uid!(resp, |uid| store.get_message_by_id(&uid, message_id));
         }
-        StorageCmd::ApplyTimelineBatch { rows, resp } => {
-            with_uid!(resp, |uid| store.apply_timeline_batch(&uid, &rows).map(|applied| {
-                rows.into_iter().map(|(input, _)| input).zip(applied).collect()
-            }));
+        StorageCmd::ApplyTimelineBatch { rows, receipts, resp } => {
+            with_uid!(resp, |uid| store.apply_timeline_with_receipts(&uid, &rows, &receipts)
+                .or_else(|err| {
+                    // Rollback released the account connection. Isolate a bad receipt
+                    // and let the caller retry the suffix through its normal path.
+                    if receipts.is_empty() { return Err(err); }
+                    store.apply_timeline_batch(&uid, &rows).map(|v| (v, Vec::new()))
+                })
+                .map(|(applied, delivered)| {
+                    (rows.into_iter().map(|(input, _)| input).zip(applied).collect(), delivered)
+                }));
         }
         StorageCmd::UpsertRemoteMessageWithResult { input, resp } => {
             with_uid!(resp, |uid| store

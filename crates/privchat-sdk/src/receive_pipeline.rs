@@ -86,6 +86,10 @@ impl ReceivePipeline {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     pub fn pop_batch(&mut self) -> Option<SyncBatch> {
         self.queue.pop_front()
     }
