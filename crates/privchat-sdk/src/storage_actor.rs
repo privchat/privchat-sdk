@@ -573,6 +573,10 @@ enum StorageCmd {
         value: Vec<u8>,
         resp: oneshot::Sender<Result<()>>,
     },
+    ClearBootstrapBadges {
+        page: Vec<crate::AntiEntropyObservation>,
+        resp: oneshot::Sender<Result<Vec<(u64, i32)>>>,
+    },
     ObservePage {
         page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize,
         resp: oneshot::Sender<Result<Vec<crate::AntiEntropyObservation>>>,
@@ -2123,6 +2127,15 @@ impl StorageHandle {
         resp_rx.await.map_err(|_| Error::ActorClosed)?
     }
 
+    pub(crate) async fn clear_bootstrap_badges(
+        &self, page: Vec<crate::AntiEntropyObservation>,
+    ) -> Result<Vec<(u64, i32)>> {
+        let (resp, rx) = oneshot::channel();
+        self.tx.send(StorageCmd::ClearBootstrapBadges { page, resp })
+            .map_err(|_| Error::ActorClosed)?;
+        rx.await.map_err(|_| Error::ActorClosed)?
+    }
+
     pub(crate) async fn observe_page(&self, page: Vec<crate::AntiEntropyObservation>, cached: bool, budget: usize) -> Result<Vec<crate::AntiEntropyObservation>> {
         let (resp, rx) = oneshot::channel();
         self.tx.send(StorageCmd::ObservePage { page, cached, budget, resp })
@@ -3094,6 +3107,9 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::KvPut { key, value, resp } => {
             with_uid!(resp, |uid| store.kv_put(&uid, &key, &value));
+        }
+        StorageCmd::ClearBootstrapBadges { page, resp } => {
+            with_uid!(resp, |uid| store.clear_covered_bootstrap_badges(&uid, &page));
         }
         StorageCmd::ObservePage { page, cached, budget, resp } => {
             with_uid!(resp, |uid| store.observe_page(&uid, page, cached, budget));

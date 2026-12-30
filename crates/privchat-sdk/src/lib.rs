@@ -4108,6 +4108,23 @@ struct ConvergenceScan {
     cursor: (u64, i32),
 }
 
+impl ConvergenceScan {
+    fn defer_after_badges(
+        &mut self,
+        observations: Vec<AntiEntropyObservation>,
+        plan: &AntiEntropyPlan,
+    ) -> AntiEntropyPage {
+        debug_assert!(self.pending.is_empty());
+        self.pending = observations;
+        AntiEntropyPage {
+            stale_found: plan.stale_found,
+            deferred: plan.stale_found,
+            unknown_channels: plan.unknown_channels,
+            ..AntiEntropyPage::idle()
+        }
+    }
+}
+
 enum ConvergenceRun {
     Bootstrap,
     Resume(ResumeRunStats),
@@ -10464,6 +10481,11 @@ impl State {
                 peer_user_id: channel.peer_user_id,
             })
             .await?;
+        self.notify_reconciled_badge(channel_id, channel_type);
+        Ok(())
+    }
+
+    fn notify_reconciled_badge(&mut self, channel_id: u64, channel_type: i32) {
         // Sync-entity events describe the messages before unread reconciliation.
         // Invalidate the row immediately after its final count is durable, ahead
         // of the per-message backlog of a deep difference.
@@ -10480,7 +10502,6 @@ impl State {
         } else {
             self.pending_events.push(event);
         }
-        Ok(())
     }
 
     /// Bounded repair for pushes lost while the transport still looked healthy.
@@ -10564,6 +10585,22 @@ impl State {
         };
         let mut observations = self.storage.observe_page(page, from_cache, budget).await?;
         let plan = bootstrap_repair_plan(&observations, budget);
+        if fast && !from_cache {
+            let changed = self.storage.clear_bootstrap_badges(observations.clone()).await?;
+            if !changed.is_empty() {
+                for (id, kind) in changed {
+                    self.notify_reconciled_badge(id, kind);
+                }
+                // Yield to list readers before advancing any of these timelines.
+                // No cursor was consumed. The next tick revalidates local progress
+                // against these same heads without issuing another batch RPC.
+                if !plan.repair.is_empty() {
+                    if let Some(scan) = &mut self.convergence_run {
+                        return Ok(scan.defer_after_badges(observations, &plan));
+                    }
+                }
+            }
+        }
         let mut messages_applied = 0usize;
         let mut repairs = plan.repair.iter().map(|key| {
             observations.iter().find(|row| row.key == *key).expect("planned key")
@@ -22889,6 +22926,26 @@ mod tests {
             assert_eq!(state.load_anti_entropy_cursor().await, (through, 2));
             assert_eq!(state.convergence_run.as_ref().unwrap().pending.len(), 500 - through as usize);
         }
+    }
+
+    #[test]
+    fn covered_badges_yield_without_claiming_repair_or_consuming_cursor() {
+        let mut scan = super::ConvergenceScan {
+            serial_page: false,
+            run: super::ConvergenceRun::Bootstrap,
+            pending: Vec::new(),
+            cursor: (44, 2),
+        };
+        let rows = vec![AntiEntropyObservation {
+            key: (45, 2), local_pts: 0, server_pts: Some(2),
+        }];
+        let plan = super::bootstrap_repair_plan(&rows, 1);
+        let deferred = scan.defer_after_badges(rows, &plan);
+        assert_eq!(scan.cursor, (44, 2));
+        assert_eq!(scan.pending[0].key, (45, 2));
+        assert_eq!(deferred.deferred, 1);
+        assert_eq!(deferred.channels_repaired, 0);
+        assert!(!deferred.is_converged());
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -2875,7 +2875,6 @@ impl LocalStore {
 
     pub fn get_channel_by_id(&self, uid: &str, channel_id: u64) -> Result<Option<StoredChannel>> {
         let conn = self.conn_for_user(uid)?;
-        let uid_i64 = uid.parse::<i64>().unwrap_or_default();
         // Reuse the preview and identity joins on this user's connection.
         // Only the statement is cached. Every call reads the current rows.
         let mut query = conn.prepare_cached(
@@ -3055,7 +3054,7 @@ impl LocalStore {
         .map_err(|e| Error::Storage(format!("get channel by id: {e}")))?;
         if let Some(existing) = channel.as_mut() {
             existing.unread_count =
-                self.resolve_channel_unread_on_read(&conn, uid_i64, existing)?;
+                self.resolve_channel_unread_on_read(&conn, existing)?;
         }
         Ok(channel)
     }
@@ -3067,7 +3066,6 @@ impl LocalStore {
         offset: usize,
     ) -> Result<Vec<StoredChannel>> {
         let conn = self.conn_for_user(uid)?;
-        let uid_i64 = uid.parse::<i64>().unwrap_or_default();
         let mut stmt = conn
             .prepare(
                 "SELECT
@@ -3272,7 +3270,7 @@ impl LocalStore {
         for row in rows {
             let mut channel =
                 row.map_err(|e| Error::Storage(format!("decode list channels row: {e}")))?;
-            channel.unread_count = self.resolve_channel_unread_on_read(&conn, uid_i64, &channel)?;
+            channel.unread_count = self.resolve_channel_unread_on_read(&conn, &channel)?;
             out.push(channel);
         }
         Ok(out)
@@ -3531,73 +3529,33 @@ impl LocalStore {
     fn resolve_channel_unread_on_read(
         &self,
         conn: &Connection,
-        uid_i64: i64,
         channel: &StoredChannel,
     ) -> Result<i32> {
-        let keep_pts: Option<i64> = conn
-            .query_row(
-                "SELECT keep_pts
-                 FROM channel_extra
-                 WHERE channel_id = ?1 AND channel_type = ?2
-                 LIMIT 1",
-                params![channel.channel_id as i64, channel.channel_type],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(|e| Error::Storage(format!("resolve channel unread query keep_pts: {e}")))?;
-        let Some(keep_pts) = keep_pts else {
-            return Ok(channel.unread_count.max(0));
-        };
-
-        let max_pts: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(pts), 0)
-                 FROM message
-                 WHERE channel_id = ?1 AND channel_type = ?2",
-                params![channel.channel_id as i64, channel.channel_type],
-                |r| r.get(0),
-            )
-            .map_err(|e| Error::Storage(format!("resolve channel unread query max_pts: {e}")))?;
-        if max_pts == 0 || keep_pts < max_pts {
-            return Ok(channel.unread_count.max(0));
+        // A covered head can only reduce the badge to zero. Avoid the
+        // cursor and timeline queries entirely for already-clear rows.
+        if channel.unread_count <= 0 {
+            return Ok(0);
         }
-
-        let exact_unread: i32 = conn
-            .query_row(
-                "SELECT COUNT(1)
-                 FROM message
-                 WHERE channel_id = ?1
-                   AND channel_type = ?2
-                   AND from_uid != ?3
-                   AND COALESCE(pts, 0) > ?4",
-                params![
-                    channel.channel_id as i64,
-                    channel.channel_type,
-                    uid_i64,
-                    keep_pts
-                ],
-                |r| r.get(0),
-            )
-            .map_err(|e| Error::Storage(format!("resolve channel unread exact count: {e}")))?;
-        let exact_unread = exact_unread.max(0);
-
-        if exact_unread != channel.unread_count.max(0) {
-            conn.execute(
-                "UPDATE channel
-                 SET unread_count = ?2, updated_at = ?3
-                 WHERE channel_id = ?1",
-                params![
-                    channel.channel_id as i64,
-                    exact_unread,
-                    chrono::Utc::now().timestamp_millis()
-                ],
-            )
-            .map_err(|e| {
-                Error::Storage(format!("resolve channel unread persist self-heal: {e}"))
-            })?;
+        let covered = conn.prepare_cached(
+            "SELECT EXISTS (
+                SELECT 1 FROM channel_extra e
+                 WHERE e.channel_id=?1 AND e.channel_type=?2 AND e.keep_pts >= (
+                     SELECT NULLIF(MAX(pts),0) FROM message
+                      WHERE channel_id=?1 AND channel_type=?2
+                 )
+            )"
+        ).map_err(|e| Error::Storage(format!("prepare cursor coverage: {e}")))?
+            .query_row(params![channel.channel_id as i64, channel.channel_type], |r| r.get::<_, bool>(0))
+            .map_err(|e| Error::Storage(format!("read cursor coverage: {e}")))?;
+        if !covered {
+            return Ok(channel.unread_count);
         }
-
-        Ok(exact_unread)
+        conn.execute(
+            "UPDATE channel SET unread_count=0, updated_at=?3
+             WHERE channel_id=?1 AND channel_type=?2",
+            params![channel.channel_id as i64, channel.channel_type, chrono::Utc::now().timestamp_millis()],
+        ).map_err(|e| Error::Storage(format!("persist covered unread: {e}")))?;
+        Ok(0)
     }
 
     /// 一条消息被撤回后，把它从该会话的未读角标里扣掉。
@@ -5972,28 +5930,23 @@ impl LocalStore {
         channel_type: i32,
     ) -> Result<i32> {
         let conn = self.conn_for_user(uid)?;
-        let from_channel = conn
-            .prepare_cached("SELECT unread_count FROM channel WHERE channel_id = ?1 LIMIT 1")
-            .map_err(|e| Error::Storage(format!("prepare channel unread_count: {e}")))?
-            .query_row(
-                params![channel_id as i64],
-                |r| r.get::<_, i32>(0),
-            )
-            .optional()
-            .map_err(|e| Error::Storage(format!("query channel unread_count: {e}")))?;
-        if let Some(v) = from_channel {
-            return Ok(v);
-        }
-        let from_extra: i64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(unread_count), 0)
-                 FROM message_extra
-                 WHERE channel_id = ?1 AND channel_type = ?2",
-                params![channel_id as i64, channel_type],
-                |r| r.get(0),
-            )
-            .map_err(|e| Error::Storage(format!("query message_extra unread_count: {e}")))?;
-        Ok(from_extra as i32)
+        let mut query = Self::unread_query(&conn)?;
+        Self::read_unread(&mut query, channel_id, channel_type)
+    }
+
+    fn unread_query(conn: &Connection) -> Result<rusqlite::CachedStatement<'_>> {
+        // COALESCE short-circuits the fallback for a materialized channel.
+        conn.prepare_cached(
+            "SELECT COALESCE(
+                 (SELECT unread_count FROM channel WHERE channel_id=?1 AND channel_type=?2),
+                 (SELECT SUM(unread_count) FROM message_extra WHERE channel_id=?1 AND channel_type=?2),
+                 0)"
+        ).map_err(|e| Error::Storage(format!("prepare unread: {e}")))
+    }
+
+    fn read_unread(query: &mut rusqlite::CachedStatement<'_>, id: u64, kind: i32) -> Result<i32> {
+        query.query_row(params![id as i64, kind], |r| r.get(0))
+            .map_err(|e| Error::Storage(format!("read unread: {e}")))
     }
 
     pub fn count_materialized_unread(
@@ -6164,11 +6117,18 @@ impl LocalStore {
         &self, uid: &str, keys: Vec<(u64, i32)>, limit: usize,
     ) -> Result<Vec<crate::LocalChannelRead>> {
         let tree = self.account_tree(uid, ACCOUNT_TREE_KV)?;
-        keys.into_iter().map(|(id, kind)| {
+        // Return the cached connection before list_messages checks it out.
+        let counts = {
+            let conn = self.conn_for_user(uid)?;
+            let mut query = Self::unread_query(&conn)?;
+            keys.iter().map(|&(id, kind)| Self::read_unread(&mut query, id, kind))
+                .collect::<Result<Vec<_>>>()?
+        };
+        keys.into_iter().zip(counts).map(|((id, kind), unread)| {
             let state = crate::ChannelSyncSnapshot {
                 local_pts: Self::read_channel_pts(&tree, &crate::State::resume_channel_pts_key(id, kind))?.unwrap_or(0),
                 server_pts: Self::read_channel_pts(&tree, &crate::State::server_pts_key(id, kind))?,
-                unread: self.get_channel_unread_count(uid, id, kind)?,
+                unread,
             };
             let messages = if limit == 0 { Vec::new() } else {
                 self.list_messages(uid, id, kind, limit, 0)?
@@ -6217,6 +6177,39 @@ impl LocalStore {
             tree.apply_batch(writes).map_err(|e| Error::Storage(format!("store server heads: {e}")))?;
         }
         Ok(page)
+    }
+
+    // A fresh remote head covered by the local read cursor proves the
+    // cold-start badge obsolete, even before its first message is materialized.
+    // Never infer coverage from a missing head, cached page or partial history.
+    pub(crate) fn clear_covered_bootstrap_badges(
+        &self, uid: &str, page: &[crate::AntiEntropyObservation],
+    ) -> Result<Vec<(u64, i32)>> {
+        let mut conn = self.conn_for_user(uid)?;
+        let tx = conn.transaction()
+            .map_err(|e| Error::Storage(format!("begin bootstrap badges: {e}")))?;
+        let mut changed = Vec::new();
+        {
+            let mut update = Self::timeline_statement(&tx,
+                "UPDATE channel SET unread_count=0
+                 WHERE channel_id=?1 AND channel_type=?2 AND unread_count>0
+                   AND COALESCE(is_deleted,0)=0
+                   AND EXISTS (SELECT 1 FROM channel_extra
+                         WHERE channel_id=?1 AND channel_type=?2 AND keep_pts>=?3)
+                   AND NOT EXISTS (SELECT 1 FROM message
+                         WHERE channel_id=?1 AND channel_type=?2 AND pts>?3)")?;
+            for row in page {
+                let Some(head) = row.server_pts.filter(|p| *p > 0 && *p <= i64::MAX as u64) else { continue };
+                if row.local_pts != 0 { continue; }
+                let (id, kind) = row.key;
+                if update.execute(params![id as i64, kind, head as i64])
+                    .map_err(|e| Error::Storage(format!("clear bootstrap badge: {e}")))? != 0 {
+                    changed.push(row.key);
+                }
+            }
+        }
+        tx.commit().map_err(|e| Error::Storage(format!("commit bootstrap badges: {e}")))?;
+        Ok(changed)
     }
 
     pub(crate) fn covered_zero(&self, uid: &str, id: u64, kind: i32) -> Result<bool> {
@@ -9718,6 +9711,39 @@ mod tests {
             unread, 2,
             "同一条撤回被重放了 4 次，角标被多扣了——剩下两条没读的消息不该因此消失"
         );
+    }
+
+    #[test]
+    fn bootstrap_badge_requires_a_matching_fresh_covered_head() {
+        let store = test_store();
+        let uid = "10017";
+        let row = crate::AntiEntropyObservation {
+            key: (3901, 2), local_pts: 0, server_pts: Some(10),
+        };
+        store.upsert_channel(uid, &UpsertChannelInput {
+            channel_id: 3901, channel_type: 2, channel_name: "team".into(),
+            channel_remark: String::new(), avatar: String::new(), unread_count: 3,
+            top: 0, mute: 0, last_msg_timestamp: 10, last_local_message_id: 0,
+            last_msg_content: "preview".into(), version: 1, peer_user_id: None,
+        }).unwrap();
+        let clear = |obs| store.clear_covered_bootstrap_badges(uid, &[obs]).unwrap();
+        assert!(clear(row.clone()).is_empty());
+        store.upsert_channel_extra(uid, &UpsertChannelExtraInput {
+            channel_id: 3901, channel_type: 2, browse_to: 10, keep_pts: 10,
+            keep_offset_y: 0, draft: String::new(), draft_updated_at: 0,
+        }).unwrap();
+        for head in [None, Some(0), Some(11), Some(u64::MAX)] {
+            assert!(clear(crate::AntiEntropyObservation { server_pts: head, ..row.clone() }).is_empty());
+        }
+        assert!(clear(crate::AntiEntropyObservation { key: (3901, 1), ..row.clone() }).is_empty());
+        assert!(clear(crate::AntiEntropyObservation { local_pts: 1, ..row.clone() }).is_empty());
+        assert_eq!(store.get_channel_unread_count(uid, 3901, 2).unwrap(), 3);
+        let page = store.read_local_channels(uid, vec![(3901, 1), (3901, 2)], 0).unwrap();
+        assert_eq!((page[0].state.unread, page[1].state.unread), (0, 3));
+        assert_eq!(clear(row.clone()), vec![(3901, 2)]);
+        assert!(clear(row).is_empty());
+        assert_eq!(store.get_channel_unread_count(uid, 3901, 2).unwrap(), 0);
+        assert_eq!(store.list_channels(uid, 20, 0).unwrap()[0].unread_count, 0);
     }
 
     #[test]
