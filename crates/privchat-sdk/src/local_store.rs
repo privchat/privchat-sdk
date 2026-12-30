@@ -8413,6 +8413,85 @@ mod tests {
     }
 
     #[test]
+    fn timeline_batch_matches_sequential_projection_and_rolls_back_with_receipts() {
+        let uid = "120001";
+        let row = |id: u64, sender, bump| {
+            (
+                UpsertRemoteMessageInput {
+                    server_message_id: id,
+                    pts: id as i64,
+                    order_seq: id as i64,
+                    channel_id: 444,
+                    channel_type: 2,
+                    from_uid: sender,
+                    status: 2,
+                    content: format!("body-{id}"),
+                    timestamp: 1700000000000 + id as i64,
+                    ..Default::default()
+                },
+                bump,
+            )
+        };
+        let rows = [
+            row(12, 333, true),
+            row(11, 333, true),
+            row(12, 333, true),
+            row(15, 120001, true),
+            row(14, 333, false),
+            row(13, 333, true),
+        ];
+        for (keep, initial, expected) in [(0, 4, 7), (0, i32::MAX, i32::MAX), (12, 4, 1)] {
+            let batch = test_store();
+            let single = test_store();
+            for store in [&batch, &single] {
+                let conn = store.conn_for_user(uid).unwrap();
+                conn.execute(
+                    "INSERT INTO channel(channel_id,channel_type,unread_count,version)
+                              VALUES(444,2,?1,7)",
+                    [initial],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO channel_extra(channel_id,channel_type,keep_pts)
+                              VALUES(444,2,?1)",
+                    [keep],
+                )
+                .unwrap();
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON message_extra
+                     WHEN NEW.delivered_at=777 BEGIN SELECT RAISE(ABORT,'late failure'); END;",
+                )
+                .unwrap();
+            }
+            let state = |store: &LocalStore| {
+                store.conn_for_user(uid).unwrap().query_row(
+                "SELECT unread_count,last_local_message_id,last_msg_timestamp,last_msg_content,version
+                 FROM channel WHERE channel_id=444", [],
+                |r| Ok((r.get::<_,i32>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?,
+                        r.get::<_,String>(3)?, r.get::<_,i64>(4)?))).unwrap()
+            };
+            assert!(batch
+                .apply_timeline_with_receipts(uid, &rows, &[(11, 777)])
+                .is_err());
+            assert_eq!(batch.conn_for_user(uid).unwrap()
+                .query_row("SELECT count(*) FROM message", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            assert_eq!(batch.get_channel_by_id(uid, 444).unwrap().unwrap().unread_count, initial);
+            for _ in 0..2 {
+                let applied = batch.apply_timeline_batch(uid, &rows).unwrap();
+                for ((input, bump), got) in rows.iter().zip(applied) {
+                    let want = single.apply_timeline_message(uid, input, *bump).unwrap();
+                    assert_eq!(got.message.inserted_new, want.message.inserted_new);
+                    assert_eq!(got.message.message_id, want.message.message_id);
+                    assert_eq!(got.hydrate_peer, want.hydrate_peer);
+                }
+                assert_eq!(state(&batch), state(&single));
+                assert_eq!(state(&batch).0, expected);
+                assert_eq!(state(&batch).3, "body-15");
+            }
+        }
+    }
+
+    #[test]
     fn a_late_timeline_failure_rolls_back_earlier_rows_and_their_unread_counts() {
         let store = test_store();
         let uid = "120001";
