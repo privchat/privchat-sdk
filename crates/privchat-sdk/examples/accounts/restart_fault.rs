@@ -73,6 +73,18 @@ fn spawn_child(dir: &Path, mode: &str) -> BoxResult<ScopedChild> {
 }
 
 pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
+    let privacy_probe = dir.join("probe-privacy").is_file();
+    if privacy_probe {
+        let before = manager.privacy_get("bob").await?;
+        if !before.allow_receive_message_from_non_friend {
+            return Err(std::io::Error::other("expected fresh privacy fixture").into());
+        }
+        let update = manager.privacy_update("bob", Some(false)).await?;
+        if !update.success || update.user_id != before.user_id || update.allow_receive_message_from_non_friend {
+            return Err(std::io::Error::other("privacy patch did not take effect").into());
+        }
+        signal(dir, "privacy-applied", before.user_id.to_string())?;
+    }
     let alice = manager.account_config("alice")?;
     let channel_id = manager
         .cached_direct_channel("alice", "bob")
@@ -174,6 +186,13 @@ pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
         != 0
     {
         return Err(std::io::Error::other("Bob's unread projection did not clear").into());
+    }
+    if privacy_probe {
+        let after = manager.privacy_get("bob").await?;
+        if after.user_id != manager.user_id("bob")? || after.allow_receive_message_from_non_friend {
+            return Err(std::io::Error::other("privacy setting reverted after failover").into());
+        }
+        signal(dir, "privacy-recovered", after.user_id.to_string())?;
     }
     signal(dir, "passed", committed_id.to_string())?;
     println!("[PASS] real ACK loss, sender death, server restart and read reconciliation");
