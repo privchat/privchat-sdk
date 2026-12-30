@@ -94,6 +94,10 @@ async fn main() -> BoxResult<()> {
     println!("\n2) 申请分片 token → 服务端必须下发分片方案");
     let plaintext = random_blob(ts, PLAINTEXT_LEN);
     let digest = sha256_hex(&plaintext);
+    let split_fixture = std::env::var_os("PRIVCHAT_TEST_FILE_PORTS").is_some();
+    if split_fixture {
+        check_whole_probe(&sdk, plaintext.len(), &digest, false).await?;
+    }
     let token = request_chunked_token(&sdk, plaintext.len(), &digest, false).await?;
     assert_eq!(
         token["already_exists"].as_bool(),
@@ -249,6 +253,10 @@ async fn main() -> BoxResult<()> {
 
     // ---------------------------------------------------------------- 场景 5
     println!("\n6) 同一份明文再走一次 → 秒传命中，正文一个字节都不用再传");
+    if split_fixture {
+        check_whole_probe(&sdk, plaintext.len(), &digest, true).await?;
+        println!("PASS whole upload preflight miss and hit");
+    }
     let again = request_chunked_token(&sdk, plaintext.len(), &digest, false).await?;
     assert_eq!(
         again["already_exists"].as_bool(),
@@ -309,6 +317,34 @@ fn control_http(url: &str) -> BoxResult<reqwest::Client> {
         })
         .unwrap_or_default();
     Ok(privchat_sdk::file_plane_http::control_client(url, &pins)?)
+}
+
+async fn check_whole_probe(
+    sdk: &PrivchatSdk,
+    size: usize,
+    digest: &str,
+    expected: bool,
+) -> BoxResult<()> {
+    let body = json!({
+        "user_id": 0,
+        "file_type": "file",
+        "business_type": "message",
+        "plaintext_size": size,
+        "plaintext_sha256": digest.to_ascii_uppercase(),
+        "mime_type": "application/octet-stream",
+        "filename": "whole-probe.bin",
+    });
+    let raw = sdk
+        .rpc_call("file/request_upload_token".to_string(), body.to_string())
+        .await?;
+    let reply: Value = serde_json::from_str(&raw)?;
+    if reply["already_exists"].as_bool() != Some(expected)
+        || reply["file_id"].as_str() != Some("")
+        || reply["token"].as_str().unwrap_or_default().is_empty()
+    {
+        return Err("whole upload preflight disagrees with publication state".into());
+    }
+    Ok(())
 }
 
 async fn request_chunked_token(
