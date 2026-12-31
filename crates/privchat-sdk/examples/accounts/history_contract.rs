@@ -46,6 +46,27 @@ pub async fn verify(
     {
         return Err(Error::other("batch PTS visibility or order mismatch").into());
     }
+    let delta: privchat_protocol::rpc::sync::GetDifferenceResponse = manager
+        .rpc_typed(
+            "alice",
+            sync::GET_DIFFERENCE,
+            &privchat_protocol::rpc::sync::GetDifferenceRequest {
+                channel_id: channel,
+                channel_type: DIRECT_SYNC_CHANNEL_TYPE,
+                last_pts: pts - 1,
+                limit: Some(1),
+            },
+        )
+        .await?;
+    if delta.current_pts < pts
+        || delta.commits.len() != 1
+        || delta.commits[0].server_msg_id != id
+        || delta.commits[0].pts != pts
+        || delta.commits[0].channel_id != channel
+        || delta.has_more != (delta.current_pts > pts)
+    {
+        return Err(Error::other("difference does not match committed receipt").into());
+    }
     let sdk = manager.sdk("alice")?;
     verify_window(&sdk, channel, id, pts, "hello").await?;
     println!("PASS SDK authorized PTS and committed history window");

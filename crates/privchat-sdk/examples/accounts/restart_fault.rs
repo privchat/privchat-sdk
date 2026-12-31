@@ -399,6 +399,17 @@ pub async fn child(mode: &str) -> BoxResult<()> {
             }
             let mut events = sdk.subscribe_events();
             if dir.join("verify-recovered-history").is_file() {
+                use privchat_protocol::rpc::sync::{GetChannelPtsRequest, GetChannelPtsResponse};
+                let head: GetChannelPtsResponse = sdk.rpc_call_typed(
+                    sync::GET_CHANNEL_PTS,
+                    &GetChannelPtsRequest {
+                        channel_id: f.channel_id,
+                        channel_type: DIRECT_SYNC_CHANNEL_TYPE,
+                    },
+                ).await?;
+                if head.current_pts < pts {
+                    return Err(std::io::Error::other("Gate 1 PTS regressed after retry").into());
+                }
                 crate::history_contract::verify_window(&sdk, f.channel_id, server_id, pts, "restart").await?;
                 signal(&dir, "verified-recovered-history", format!("{server_id}|{pts}"))?;
             }
