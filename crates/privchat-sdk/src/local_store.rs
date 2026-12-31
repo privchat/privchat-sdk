@@ -2010,8 +2010,47 @@ impl LocalStore {
             .map_err(|e| Error::Storage(format!("begin timeline apply: {e}")))?;
         let current = uid.parse::<u64>().ok();
         let mut results = Vec::with_capacity(rows.len());
-        for (input, may_bump) in rows {
-            results.push(Self::apply_timeline_row(&tx, current, input, *may_bump)?);
+        let first = &rows[0].0;
+        let mut fold = rows.len() > 1 && rows.iter().all(|(input, _)| {
+            input.pts > 0 && input.channel_id == first.channel_id && input.channel_type == first.channel_type
+        });
+        let mut bumps = 0_i64;
+        for (index, (input, may_bump)) in rows.iter().enumerate() {
+            let now = chrono::Utc::now().timestamp_millis();
+            let message = Self::upsert_one_in_tx(&tx, input, now, current)?;
+            let channel = input.channel_id as i64;
+            let kind = input.channel_type;
+            // Check after acquiring the write transaction. A positive read
+            // cursor can reset unread mid-batch, and placeholder creation or
+            // tombstone revival can emit peer hydration at a specific row.
+            if fold && index == 0 {
+                fold = Self::timeline_statement(&tx,
+                    "SELECT EXISTS(SELECT 1 FROM channel c
+                     LEFT JOIN channel_extra e USING(channel_id,channel_type)
+                     WHERE c.channel_id=?1 AND c.channel_type=?2 AND COALESCE(c.is_deleted,0)=0
+                       AND (e.channel_id IS NULL OR e.keep_pts=0))")?
+                    .query_row(params![channel, kind], |r| r.get(0))
+                    .map_err(|e| Error::Storage(format!("timeline batch eligibility: {e}")))?;
+            }
+            let incoming = *may_bump && message.inserted_new && current != Some(input.from_uid);
+            let hydrate_peer = if fold {
+                // With no positive cursor, unread only increases. Select the
+                // indexed winner after the final upsert, never by arrival order.
+                bumps += i64::from(incoming);
+                if index + 1 == rows.len() {
+                    Self::project_timeline_row(&tx, current, input, message.message_id, now, Some(0), bumps)?
+                } else {
+                    None
+                }
+            } else {
+                let keep: Option<i64> = Self::timeline_statement(&tx,
+                    "SELECT keep_pts FROM channel_extra WHERE channel_id=?1 AND channel_type=?2")?
+                    .query_row(params![channel, kind], |r| r.get(0)).optional()
+                    .map_err(|e| Error::Storage(format!("timeline cursor: {e}")))?;
+                let bump = incoming && keep.is_none_or(|pts| input.pts > pts);
+                Self::project_timeline_row(&tx, current, input, message.message_id, now, keep, i64::from(bump))?
+            };
+            results.push(TimelineApply { message, hydrate_peer });
         }
         let mut delivered = Vec::with_capacity(receipts.len());
         for &(id, at) in receipts {
@@ -2031,20 +2070,13 @@ impl LocalStore {
             .map_err(|e| Error::Storage(format!("prepare timeline statement: {e}")))
     }
 
-    fn apply_timeline_row(
+    fn project_timeline_row(
         tx: &rusqlite::Transaction<'_>, current: Option<u64>,
-        input: &UpsertRemoteMessageInput, may_bump: bool,
-    ) -> Result<TimelineApply> {
-        let now = chrono::Utc::now().timestamp_millis();
-        let message = Self::upsert_one_in_tx(tx, input, now, current)?;
+        input: &UpsertRemoteMessageInput, message_id: u64, now: i64,
+        keep: Option<i64>, bump: i64,
+    ) -> Result<Option<u64>> {
         let channel = input.channel_id as i64;
         let kind = input.channel_type;
-        let keep: Option<i64> = Self::timeline_statement(tx,
-            "SELECT keep_pts FROM channel_extra WHERE channel_id=?1 AND channel_type=?2")?
-            .query_row(params![channel, kind], |r| r.get(0)).optional().map_err(|e| Error::Storage(format!("timeline cursor: {e}")))?;
-        let bump = may_bump && message.inserted_new && current != Some(input.from_uid)
-            && keep.is_none_or(|pts| input.pts > pts);
-
         // Select the same indexed timeline head as get_channel_by_id. Neither
         // a replay nor an older arrival may replace a newer local preview.
         // Leave entity version, peer identity and user preferences untouched.
@@ -2076,7 +2108,7 @@ impl LocalStore {
                     peer_user_id=COALESCE(channel.peer_user_id,excluded.peer_user_id)
                  WHERE channel.channel_type=?2 AND channel.is_deleted=1 AND channel.version=0
                    AND (SELECT created_at FROM message WHERE id=?5)>IFNULL(channel.last_msg_timestamp,0)")?
-                .execute(params![channel, kind, now, peer, message.message_id]).map_err(|e| Error::Storage(format!("timeline channel: {e}")))?;
+                .execute(params![channel, kind, now, peer, message_id]).map_err(|e| Error::Storage(format!("timeline channel: {e}")))?;
             if created != 0 {
                 if project()? != 1 {
                     return Err(Error::Storage("missing timeline channel after insert".into()));
@@ -2084,7 +2116,7 @@ impl LocalStore {
                 hydrate_peer = peer;
             }
         }
-        Ok(TimelineApply { message, hydrate_peer })
+        Ok(hydrate_peer)
     }
 
     fn batch_upsert_inner(
@@ -8485,7 +8517,10 @@ mod tests {
                 )
                 .unwrap();
                 conn.execute_batch(
-                    "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON message_extra
+                    "CREATE TEMP TABLE preview_writes(n INTEGER);
+                     CREATE TEMP TRIGGER count_preview AFTER UPDATE OF last_local_message_id ON channel
+                     BEGIN INSERT INTO preview_writes VALUES(1); END;
+                     CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON message_extra
                      WHEN NEW.delivered_at=777 BEGIN SELECT RAISE(ABORT,'late failure'); END;",
                 )
                 .unwrap();
@@ -8503,8 +8538,11 @@ mod tests {
             assert_eq!(batch.conn_for_user(uid).unwrap()
                 .query_row("SELECT count(*) FROM message", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
             assert_eq!(batch.get_channel_by_id(uid, 444).unwrap().unwrap().unread_count, initial);
-            for _ in 0..2 {
+            for pass in 1..=2 {
                 let applied = batch.apply_timeline_batch(uid, &rows).unwrap();
+                let writes: usize = batch.conn_for_user(uid).unwrap()
+                    .query_row("SELECT count(*) FROM preview_writes", [], |r| r.get(0)).unwrap();
+                assert_eq!(writes, pass * if keep == 0 { 1 } else { rows.len() });
                 for ((input, bump), got) in rows.iter().zip(applied) {
                     let want = single.apply_timeline_message(uid, input, *bump).unwrap();
                     assert_eq!(got.message.inserted_new, want.message.inserted_new);
@@ -8516,6 +8554,29 @@ mod tests {
                 assert_eq!(state(&batch).3, "body-15");
             }
         }
+    }
+
+    #[test]
+    fn timeline_batch_preserves_absent_cursor_and_mixed_channel_semantics() {
+        let uid = "120001";
+        let store = test_store();
+        let row = |id, channel, pts| (UpsertRemoteMessageInput {
+            server_message_id: id, pts, order_seq: id as i64, channel_id: channel,
+            channel_type: 2, from_uid: 333, status: 2, content: format!("body-{id}"),
+            timestamp: 1700000000000 + id as i64, ..Default::default()
+        }, true);
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "INSERT INTO channel(channel_id,channel_type,unread_count,version)
+             VALUES(444,2,0,1),(445,2,0,2);"
+        ).unwrap();
+        // Absent keep_pts differs from keep_pts=0 for unsequenced messages.
+        store.apply_timeline_batch(uid, &[row(7,444,0),row(8,444,1)]).unwrap();
+        store.apply_timeline_batch(uid, &[row(9,445,1),row(10,444,2)]).unwrap();
+        store.apply_timeline_batch(uid, &[row(12,444,4),row(11,444,3)]).unwrap();
+        let first = store.get_channel_by_id(uid, 444).unwrap().unwrap();
+        assert_eq!(first.unread_count, 5);
+        assert_eq!(first.last_msg_content, "body-12");
+        assert_eq!(store.get_channel_by_id(uid,445).unwrap().unwrap().unread_count, 1);
     }
 
     #[test]
