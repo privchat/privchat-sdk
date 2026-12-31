@@ -664,6 +664,32 @@ pub async fn run(manager: &MultiAccountManager, dir: &Path) -> BoxResult<()> {
     Ok(())
 }
 
+// An expired reconnect hands authentication back to refresh_host. Wait only
+// before the first submission, never replay a possibly committed request.
+async fn await_soak_sender(manager: &MultiAccountManager, key: &str) -> BoxResult<()> {
+    use privchat_sdk::ConnectionState;
+    let sdk = manager.sdk(key)?;
+    let expected = manager.user_id(key)?.to_string();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = sdk.session_status().await?;
+            if matches!(status.state, ConnectionState::Terminated | ConnectionState::Shutdown)
+                || status.account_uid.as_ref().is_some_and(|uid| uid != &expected)
+            {
+                return Err::<(), crate::BoxError>(Error::other("soak sender session lost").into());
+            }
+            if status.state == ConnectionState::Authenticated
+                && status.account_uid.as_ref() == Some(&expected)
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| Error::other(format!("soak sender {key} authentication timeout")))?
+}
+
 /// Four concurrent publishers and eight independent receiving devices.
 pub async fn group(manager: &mut MultiAccountManager, dir: &Path) -> BoxResult<()> {
     use crate::account_manager::GROUP_SYNC_CHANNEL_TYPE as KIND;
@@ -698,6 +724,10 @@ pub async fn group(manager: &mut MultiAccountManager, dir: &Path) -> BoxResult<(
                 for i in 0..25 {
                     let text = format!("{prefix}{key}-{i}");
                     let now = Instant::now();
+                    // Charge recovery to both first-message and batch latency.
+                    if soak && i == 0 {
+                        await_soak_sender(manager, key).await?;
+                    }
                     let (r, read_us, write_us) = manager.send_text_timed(key, channel, KIND, &text).await?;
                     let (Some(id), Some(pts)) = (r.server_msg_id, r.pts) else {
                         return Err::<_, crate::BoxError>(
