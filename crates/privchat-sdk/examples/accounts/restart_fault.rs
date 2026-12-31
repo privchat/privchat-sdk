@@ -398,6 +398,10 @@ pub async fn child(mode: &str) -> BoxResult<()> {
                 .into());
             }
             let mut events = sdk.subscribe_events();
+            if dir.join("verify-recovered-history").is_file() {
+                crate::history_contract::verify_window(&sdk, f.channel_id, server_id, pts, "restart").await?;
+                signal(&dir, "verified-recovered-history", format!("{server_id}|{pts}"))?;
+            }
             signal(&dir, "cross-gate-retry", format!("{server_id}|{pts}"))?;
             if dir.join("probe-notices").is_file() {
                 let expected = await_marker(&dir, "notice-message").await?;

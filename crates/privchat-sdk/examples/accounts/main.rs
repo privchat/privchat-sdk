@@ -22,6 +22,7 @@ mod dead_recovery;
 mod phases;
 mod restart_fault;
 mod gate_load;
+mod history_contract;
 mod raft_reconnect;
 mod refresh_host;
 mod types;

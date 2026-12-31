@@ -195,6 +195,12 @@ impl TestPhases {
                 .push("some hello-friend submit rejected".to_string());
         }
 
+        if std::env::var("PRIVCHAT_VERIFY_HISTORY").as_deref() == Ok("1") {
+            crate::history_contract::verify(manager, ab, bc, &s1).await?;
+            metrics.rpc_calls += 4;
+            metrics.rpc_successes += 4;
+        }
+
         Ok(PhaseResult {
             phase_name: "direct-hello-send".to_string(),
             success: metrics.errors.is_empty(),
