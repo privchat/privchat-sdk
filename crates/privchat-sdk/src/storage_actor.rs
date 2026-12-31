@@ -592,7 +592,7 @@ enum StorageCmd {
     },
     DifferenceUnread {
         id: u64, kind: i32, checkpoint: Option<u64>,
-        resp: oneshot::Sender<Result<Option<(StoredChannel, i32)>>>,
+        resp: oneshot::Sender<Result<bool>>,
     },
     KvGet {
         key: String,
@@ -2162,7 +2162,7 @@ impl StorageHandle {
 
     pub(crate) async fn difference_unread(
         &self, id: u64, kind: i32, checkpoint: Option<u64>,
-    ) -> Result<Option<(StoredChannel, i32)>> {
+    ) -> Result<bool> {
         let (resp, rx) = oneshot::channel();
         self.tx.send(StorageCmd::DifferenceUnread { id, kind, checkpoint, resp })
             .map_err(|_| Error::ActorClosed)?;
@@ -3122,30 +3122,15 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         }
         StorageCmd::DifferenceUnread { id, kind, checkpoint, resp } => {
             with_uid!(resp, |uid| (|| {
-                // Publish the fully applied prefix before projection, as in the
-                // paginated path. Keep all reads in one account/actor turn.
+                // The caller can be preempted. Finish both writes in one
+                // actor turn, projection first so an interrupted checkpoint
+                // can only result in an idempotent replay.
+                let changed = store.reconcile_difference_unread(&uid, id, kind)?;
                 if let Some(pts) = checkpoint {
                     let key = crate::State::resume_channel_pts_key(id, kind);
                     store.kv_put(&uid, &key, pts.to_string().as_bytes())?;
                 }
-                if store.covered_zero(&uid, id, kind)? {
-                    return Ok(None);
-                }
-                let Some(channel) = store.get_channel_by_id(&uid, id)? else {
-                    return Ok(None);
-                };
-                let max = store.max_message_pts(&uid, id, kind)?;
-                if max == 0 {
-                    return Ok(None);
-                }
-                let keep = store.get_channel_extra(&uid, id, kind)?.map_or(0, |extra| extra.keep_pts);
-                // A partial timeline is only a lower bound for unread.
-                let unread = if keep >= max {
-                    0
-                } else {
-                    channel.unread_count.max(store.count_materialized_unread(&uid, id, kind)?)
-                };
-                Ok((unread != channel.unread_count).then_some((channel, unread)))
+                Ok(changed)
             })());
         }
         StorageCmd::KvGet { key, resp } => {

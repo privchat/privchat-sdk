@@ -15,12 +15,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
 use std::collections::{HashSet, VecDeque};
 
 use privchat_protocol::rpc::sync::SyncEntityItem;
 
 #[derive(Debug, Clone)]
 pub struct SyncBatch {
+    pub bump_unread: bool,
     pub entity_type: String,
     pub scope: Option<String>,
     pub items: Vec<SyncEntityItem>,
@@ -33,7 +35,7 @@ pub struct ReceivePipelineStats {
 }
 
 pub struct ReceivePipeline {
-    queue: VecDeque<SyncBatch>,
+    queue: VecDeque<Arc<SyncBatch>>,
     recent_keys: HashSet<String>,
     recent_key_order: VecDeque<String>,
     recent_key_limit: usize,
@@ -61,6 +63,16 @@ impl ReceivePipeline {
         scope: Option<String>,
         items: Vec<SyncEntityItem>,
     ) -> ReceivePipelineStats {
+        self.enqueue_with_policy(entity_type, scope, items, false)
+    }
+
+    pub(crate) fn enqueue_with_policy(
+        &mut self,
+        entity_type: String,
+        scope: Option<String>,
+        items: Vec<SyncEntityItem>,
+        bump_unread: bool,
+    ) -> ReceivePipelineStats {
         let mut accepted = Vec::with_capacity(items.len());
         let mut dropped_duplicates = 0usize;
         for item in items {
@@ -74,11 +86,12 @@ impl ReceivePipeline {
         }
         let queued_items = accepted.len();
         if !accepted.is_empty() {
-            self.queue.push_back(SyncBatch {
+            self.queue.push_back(Arc::new(SyncBatch {
+                bump_unread,
                 entity_type,
                 scope,
                 items: accepted,
-            });
+            }));
         }
         ReceivePipelineStats {
             queued_items,
@@ -90,12 +103,15 @@ impl ReceivePipeline {
         self.queue.is_empty()
     }
 
-    pub fn pop_batch(&mut self) -> Option<SyncBatch> {
-        self.queue.pop_front()
+    // An actor slice can be cancelled at any await. Keep the deduped
+    // input and its original unread policy reachable until storage succeeds.
+    pub(crate) fn pending(&self) -> Option<Arc<SyncBatch>> {
+        self.queue.front().cloned()
     }
 
-    pub fn requeue_front(&mut self, batch: SyncBatch) {
-        self.queue.push_front(batch);
+    pub(crate) fn committed(&mut self, batch: &Arc<SyncBatch>) {
+        assert!(self.queue.front().is_some_and(|head| Arc::ptr_eq(head, batch)));
+        self.queue.pop_front();
     }
 
     fn remember_key(&mut self, key: String) {
@@ -131,6 +147,36 @@ mod tests {
             deleted: false,
             payload: Some(serde_json::json!({"id": entity_id, "v": version})),
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_repair_survives_dedup_and_a_live_push() {
+        let mut pipeline = ReceivePipeline::default();
+        let repair = |p: &mut ReceivePipeline| {
+            p.enqueue("message".into(), Some("2:1".into()), vec![item("42", 7)])
+        };
+        assert_eq!(repair(&mut pipeline).queued_items, 1);
+        let cancelled = async {
+            let batch = pipeline.pending().unwrap();
+            std::future::pending::<()>().await;
+            pipeline.committed(&batch);
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled => panic!("unexpected commit"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(repair(&mut pipeline).dropped_duplicates, 1);
+        pipeline.enqueue_with_policy("message".into(), None, vec![item("43", 8)], true);
+        let retry = pipeline.pending().unwrap();
+        assert_eq!(retry.items[0].entity_id, "42");
+        assert!(!retry.bump_unread);
+        pipeline.committed(&retry);
+        let live = pipeline.pending().unwrap();
+        assert!(live.bump_unread);
+        pipeline.committed(&live);
+        assert!(pipeline.is_empty());
+        assert_eq!(repair(&mut pipeline).queued_items, 0);
     }
 
     #[test]

@@ -6212,6 +6212,40 @@ impl LocalStore {
         Ok(changed)
     }
 
+    // Called only by the storage actor. Do not replace preview, preferences
+    // or entity version when projecting the committed timeline.
+    pub(crate) fn reconcile_difference_unread(&self, uid: &str, id: u64, kind: i32) -> Result<bool> {
+        if self.covered_zero(uid, id, kind)? {
+            return Ok(false);
+        }
+        let Some(channel) = self.get_channel_by_id(uid, id)? else {
+            return Ok(false);
+        };
+        let max = self.max_message_pts(uid, id, kind)?;
+        if max == 0 {
+            return Ok(false);
+        }
+        let keep = self.get_channel_extra(uid, id, kind)?.map_or(0, |extra| extra.keep_pts);
+        // A partial timeline is only a lower bound for unread.
+        let unread = if keep >= max {
+            0
+        } else {
+            channel.unread_count.max(self.count_materialized_unread(uid, id, kind)?)
+        };
+        if unread == channel.unread_count {
+            return Ok(false);
+        }
+        let conn = self.conn_for_user(uid)?;
+        let changed = Self::timeline_statement(&conn,
+            "UPDATE channel SET unread_count=?3, updated_at=?4 WHERE channel_id=?1 AND channel_type=?2")?
+            .execute(params![id as i64, kind, unread, chrono::Utc::now().timestamp_millis()])
+            .map_err(|e| Error::Storage(format!("difference unread: {e}")))?;
+        if changed != 1 {
+            return Err(Error::Storage("difference channel changed".into()));
+        }
+        Ok(true)
+    }
+
     pub(crate) fn covered_zero(&self, uid: &str, id: u64, kind: i32) -> Result<bool> {
         let conn = self.conn_for_user(uid)?;
         let mut stmt = conn.prepare_cached(

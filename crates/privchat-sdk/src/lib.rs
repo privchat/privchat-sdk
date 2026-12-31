@@ -5631,6 +5631,7 @@ impl State {
     /// 注意顺序：先撤销自动重连意图，再推进 epoch 作废在途帧，最后清数据——
     /// 反过来做的话，清完的结构会被仍在运行的旧任务重新写脏。
     fn reset_session_scoped_state(&mut self, now_ms: i64) {
+        self.receive_pipeline = ReceivePipeline::default();
         self.convergence_run = None;
         self.should_auto_reconnect = false;
         self.reset_reconnect_backoff();
@@ -7688,6 +7689,12 @@ impl State {
                     }
                     let timing = actor_timing::step(actor_timing::Work::Timeline);
                     let suffix = receipts.iter().map(|&(_, _, id, at)| (id, at)).collect();
+                    // Storage can commit after the actor future is cancelled.
+                    // A retry then reports inserted_new=false and emits no
+                    // TimelineUpdated. Evict before dispatch, independent of events.
+                    for (input, _) in &inputs {
+                        self.evict_channel_cache(Self::cache_key(input.channel_id, input.channel_type));
+                    }
                     let (results, delivered) = self.storage.apply_timeline_batch(inputs, suffix).await?;
                     if !delivered.is_empty() {
                         if timing.is_some() {
@@ -9511,7 +9518,7 @@ impl State {
             since_version = response.next_version;
         };
 
-        let (applied, entity_events) = self.apply_pending_receive_batches(false, &mut Vec::new()).await?;
+        let (applied, entity_events) = self.apply_pending_receive_batches(&mut Vec::new()).await?;
         if persist_cursor {
             self.save_sync_next_version(
                 &entity_type_for_apply,
@@ -10478,29 +10485,14 @@ impl State {
         channel_type: i32,
         checkpoint: Option<u64>,
     ) -> Result<()> {
-        let Some((channel, exact_unread)) = self.storage
-            .difference_unread(channel_id, channel_type, checkpoint).await?
-        else {
-            return Ok(());
-        };
-        self.storage
-            .upsert_channel(UpsertChannelInput {
-                channel_id: channel.channel_id,
-                channel_type: channel.channel_type,
-                channel_name: channel.channel_name,
-                channel_remark: channel.channel_remark,
-                avatar: channel.avatar,
-                unread_count: exact_unread,
-                top: channel.top,
-                mute: channel.mute,
-                last_msg_timestamp: channel.last_msg_timestamp,
-                last_local_message_id: channel.last_local_message_id,
-                last_msg_content: channel.last_msg_content,
-                version: channel.version,
-                peer_user_id: channel.peer_user_id,
-            })
-            .await?;
-        self.notify_reconciled_badge(channel_id, channel_type);
+        // A replay may advance PTS with no new entity event. Do not expose
+        // a cached pre-repair timeline alongside the new checkpoint.
+        if checkpoint.is_some() {
+            self.evict_channel_cache(Self::cache_key(channel_id, channel_type));
+        }
+        if self.storage.difference_unread(channel_id, channel_type, checkpoint).await? {
+            self.notify_reconciled_badge(channel_id, channel_type);
+        }
         Ok(())
     }
 
@@ -10921,15 +10913,15 @@ impl State {
         self.last_sync_entity_events.clear();
         let stats = self
             .receive_pipeline
-            .enqueue(entity_type.clone(), scope.clone(), items);
+            .enqueue_with_policy(entity_type.clone(), scope.clone(), items, bump_unread_on_incoming);
         self.last_sync_queued = stats.queued_items;
         self.last_sync_dropped_duplicates = stats.dropped_duplicates;
 
         // Only a fresh, bounded live text batch may consume its receipt suffix.
         let result = if no_backlog && stats.queued_items > 0 {
-            self.apply_pending_receive_batches(bump_unread_on_incoming, &mut receipts).await
+            self.apply_pending_receive_batches(&mut receipts).await
         } else {
-            self.apply_pending_receive_batches(bump_unread_on_incoming, &mut Vec::new()).await
+            self.apply_pending_receive_batches(&mut Vec::new()).await
         };
         if !receipts.is_empty() {
             self.apply_delivery_receipts(&receipts).await;
@@ -10942,32 +10934,21 @@ impl State {
 
     async fn apply_pending_receive_batches(
         &mut self,
-        bump_unread_on_incoming: bool,
         receipts: &mut Vec<timeline_batch::Receipt>,
     ) -> Result<(usize, Vec<SdkEvent>)> {
         let mut applied = 0usize;
         let mut entity_events: Vec<SdkEvent> = Vec::new();
-        while let Some(batch) = self.receive_pipeline.pop_batch() {
-            let count = batch.items.len();
-            match self
-                .apply_entities_with_receipts(
-                    &batch.entity_type,
-                    batch.scope.as_deref(),
-                    &batch.items,
-                    bump_unread_on_incoming,
-                    receipts,
-                )
-                .await
-            {
-                Ok(events) => {
-                    applied += count;
-                    entity_events.extend(events);
-                }
-                Err(err) => {
-                    self.receive_pipeline.requeue_front(batch);
-                    return Err(err);
-                }
-            }
+        while let Some(batch) = self.receive_pipeline.pending() {
+            let events = self.apply_entities_with_receipts(
+                &batch.entity_type,
+                batch.scope.as_deref(),
+                &batch.items,
+                batch.bump_unread,
+                receipts,
+            ).await?;
+            self.receive_pipeline.committed(&batch);
+            applied += batch.items.len();
+            entity_events.extend(events);
         }
         Ok((applied, entity_events))
     }
@@ -22930,6 +22911,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn replay_checkpoint_evicts_stale_timeline_without_an_insert_event() {
+        let (mut state, _dir) = new_seeded_state("cache-replay").await;
+        state.message_cache_policy = super::MessageCachePolicy::default();
+        let row = super::attachment_wire_caption_tests::attachment_row("");
+        for id in [10, 11] {
+            state.store_channel_cache(id, 2, vec![row.clone(); 28], false);
+            assert!(state.snapshot_from_cache(id, 2, 40, 0).is_some());
+        }
+        state.finish_difference(10, 2, Some(29)).await.unwrap();
+        assert_eq!(state.load_resume_channel_pts(10, 2).await, Some(29));
+        assert!(state.snapshot_from_cache(10, 2, 40, 0).is_none());
+        assert!(state.snapshot_from_cache(11, 2, 40, 0).is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn wider_timeline_reads_bypass_partial_and_trimmed_cache_entries() {
         let (mut state, _dir) = new_seeded_state("cache-width").await;
         state.message_cache_policy = super::MessageCachePolicy::default();
@@ -26738,6 +26734,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn realtime_message_only_bumps_unread_after_local_read_cursor() {
+        check_recovered_unread(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn checkpoint_cannot_overtake_storage_unread_reconciliation() {
+        check_recovered_unread(true).await;
+    }
+
+    async fn check_recovered_unread(storage_only: bool) {
         let (mut state, dir) = new_seeded_state("realtime-unread-read-cursor").await;
         let channel_id = 96010;
         let channel_type = 1;
@@ -26839,6 +26844,17 @@ mod tests {
             SdkEvent::TimelineUpdated { reason, .. } if reason == "sync_entity"
         )));
 
+        // The projection must already be durable when the checkpoint is visible,
+        // including a replay after the receiver of the first response went away.
+        if storage_only {
+            assert!(state.storage.difference_unread(channel_id, channel_type, Some(40)).await.unwrap());
+            assert_eq!(state.load_resume_channel_pts(channel_id, channel_type).await, Some(40));
+            assert_eq!(state.storage.get_channel_unread_count(channel_id, channel_type).await.unwrap(), 2);
+            assert!(!state.storage.difference_unread(channel_id, channel_type, Some(40)).await.unwrap());
+            state.storage.shutdown();
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
         // A lost realtime push recovered through difference contributes once.
         for _ in 0..2 {
             state
