@@ -3452,6 +3452,7 @@ enum Command {
         resp: oneshot::Sender<Result<usize>>,
     },
     KickOutboundDrain,
+    ResumeOutboundDrain { session: u64, inbound: u64 },
     CreateLocalMessage {
         input: NewMessage,
         local_message_id: Option<u64>,
@@ -4423,6 +4424,8 @@ struct State {
     /// 里显式 bump；actor loop 收到 `InboundFrame` / `InboundDisconnected` 时比对，
     /// 丢弃上一 epoch 遗留在 mpsc 通道里的帧，做到"冻结旧 inbound"。
     inbound_epoch: u64,
+    // One recovery wake per authenticated connection. Reconnects preserve session_epoch.
+    outbound_wake: Option<(u64, u64)>,
     /// 最近一次**成功**完成 resume sync 的 (inbound_epoch, 完成时刻)。
     /// P0-12 单轮化：同一连接世代内短时间的重复触发（冷启动 connect+bootstrap
     /// 双入口、重连多入口）直接跳过，避免 resume sync 全家桶连跑多轮放大重连风暴。
@@ -8829,6 +8832,28 @@ impl State {
         chrono::Utc::now().timestamp_millis() + delay_ms
     }
 
+    fn schedule_recovered_outbox(&mut self) {
+        let key = (self.session_epoch, self.inbound_epoch);
+        if self.outbound_wake == Some(key) || self.switch_is_pending() {
+            return;
+        }
+        // Never wait on our own mailbox. On saturation leave the next successful
+        // sync eligible to retry. The periodic health check remains a fallback.
+        if let Some(tx) = self.actor_tx.upgrade() {
+            let wake = Command::ResumeOutboundDrain {
+                session: key.0,
+                inbound: key.1,
+            };
+            if tx.try_send(wake).is_ok() {
+                self.outbound_wake = Some(key);
+            }
+        }
+    }
+
+    fn accepts_outbound_wake(&self, session: u64, inbound: u64) -> bool {
+        self.session_epoch == session && self.inbound_epoch == inbound && !self.switch_is_pending()
+    }
+
     async fn drain_outbound_queues(&mut self) -> Result<usize> {
         if !self.should_process_outbound_queue() {
             return Ok(0);
@@ -11598,7 +11623,10 @@ impl State {
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         match &result {
-            Ok(()) => self.sync_coordinator.complete(kind, now_ms),
+            Ok(()) => {
+                self.sync_coordinator.complete(kind, now_ms);
+                self.schedule_recovered_outbox();
+            }
             Err(error) => self.sync_coordinator.fail(
                 kind,
                 error.is_auth_terminal(),
@@ -15116,6 +15144,7 @@ impl PrivchatSdk {
                 next_reconnect_at: None,
                 auth_terminal_fired: false,
                 inbound_epoch: 0,
+                outbound_wake: None,
                 last_resume_synced: None,
                 pending_focus_catchup: None,
                 last_anti_entropy_at: Instant::now(),
@@ -16966,6 +16995,11 @@ impl PrivchatSdk {
                             Err(e) => Err(e),
                         };
                         let _ = resp.send(result);
+                    }
+                    Command::ResumeOutboundDrain { session, inbound } => {
+                        if state.accepts_outbound_wake(session, inbound) {
+                            let _ = state.drain_outbound_queues().await;
+                        }
                     }
                     Command::KickOutboundDrain => {
                         if state.should_process_outbound_queue() {
@@ -22746,6 +22780,39 @@ mod tests {
         panic!("sdk actor did not load seeded bootstrap state");
     }
 
+    #[tokio::test]
+    async fn recovered_outbox_wakeup_follows_the_authenticated_connection() {
+        let (mut state, dir) = new_seeded_state("recovered_outbox").await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        state.actor_tx = tx.downgrade();
+        state.switch_requested.store(1, std::sync::atomic::Ordering::Release);
+        state.schedule_recovered_outbox();
+        assert!(rx.try_recv().is_err());
+        assert!(!state.accepts_outbound_wake(0, 0));
+        state.switch_processed.store(1, std::sync::atomic::Ordering::Release);
+        tx.try_send(Command::KickOutboundDrain).unwrap();
+        state.schedule_recovered_outbox();
+        assert!(state.outbound_wake.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Command::KickOutboundDrain)));
+        state.schedule_recovered_outbox();
+        let Command::ResumeOutboundDrain { session, inbound } = rx.try_recv().unwrap() else {
+            panic!("missing recovery wake")
+        };
+        assert!(state.accepts_outbound_wake(session, inbound));
+        state.schedule_recovered_outbox();
+        assert!(rx.try_recv().is_err());
+        state.inbound_epoch += 1;
+        assert!(!state.accepts_outbound_wake(session, inbound));
+        state.schedule_recovered_outbox();
+        assert!(matches!(rx.try_recv(), Ok(Command::ResumeOutboundDrain { inbound: 1, .. })));
+        state.session_epoch += 1;
+        assert!(!state.accepts_outbound_wake(session, 1));
+        state.schedule_recovered_outbox();
+        assert!(matches!(rx.try_recv(), Ok(Command::ResumeOutboundDrain { session: 1, .. })));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     pub(crate) async fn new_seeded_state(name: &str) -> (State, PathBuf) {
         let dir = unique_test_dir(name);
         let storage = StorageHandle::start_at(dir.clone()).expect("start storage at test dir");
@@ -22801,6 +22868,7 @@ mod tests {
             next_reconnect_at: None,
             auth_terminal_fired: false,
             inbound_epoch: 0,
+            outbound_wake: None,
             last_resume_synced: None,
             pending_focus_catchup: None,
             last_anti_entropy_at: Instant::now(),

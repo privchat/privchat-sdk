@@ -246,6 +246,13 @@ pub async fn child(mode: &str) -> BoxResult<()> {
     } else {
         return Err(std::io::Error::other("unknown fault child mode").into());
     };
+    // Fixed stage names only. The parent may publish these timings from the driver log.
+    let started = std::time::Instant::now();
+    let observed = |stage: &str| {
+        if mode == "recover" {
+            eprintln!("restart_sdk {stage} elapsed_us {}", started.elapsed().as_micros());
+        }
+    };
     let sdk = PrivchatSdk::new(PrivchatConfig {
         endpoints: vec![ServerEndpoint {
             protocol: TransportProtocol::Tcp,
@@ -259,10 +266,14 @@ pub async fn child(mode: &str) -> BoxResult<()> {
         ..Default::default()
     });
     sdk.connect().await?;
+    observed("connect");
     let login = sdk.login(f.username, f.password, f.device_id).await?;
+    observed("login");
     sdk.authenticate(login.user_id, login.token, login.device_id)
         .await?;
+    observed("authenticate");
     sdk.run_bootstrap_sync().await?;
+    observed("bootstrap");
 
     if mode == "send" {
         if dir.join("probe-notices").is_file() {
@@ -337,6 +348,7 @@ pub async fn child(mode: &str) -> BoxResult<()> {
             }
         })
         .await??;
+        observed("outbox");
         if dir.join("recovery-gate").is_file() {
             use privchat_protocol::rpc::{
                 routes::sync,
@@ -374,6 +386,7 @@ pub async fn child(mode: &str) -> BoxResult<()> {
             {
                 return Err(std::io::Error::other("Gate 1 did not recover original claim").into());
             }
+            observed("submit");
             let page: GetDifferenceResponse = sdk
                 .rpc_call_typed(
                     sync::GET_DIFFERENCE,
@@ -397,6 +410,7 @@ pub async fn child(mode: &str) -> BoxResult<()> {
                 )
                 .into());
             }
+            observed("difference");
             let mut events = sdk.subscribe_events();
             if dir.join("verify-recovered-history").is_file() {
                 use privchat_protocol::rpc::sync::{GetChannelPtsRequest, GetChannelPtsResponse};
@@ -410,9 +424,11 @@ pub async fn child(mode: &str) -> BoxResult<()> {
                 if head.current_pts < pts {
                     return Err(std::io::Error::other("Gate 1 PTS regressed after retry").into());
                 }
+                observed("head");
                 crate::history_contract::verify_window(&sdk, f.channel_id, server_id, pts, "restart").await?;
                 signal(&dir, "verified-recovered-history", format!("{server_id}|{pts}"))?;
             }
+            observed("history");
             signal(&dir, "cross-gate-retry", format!("{server_id}|{pts}"))?;
             if dir.join("probe-notices").is_file() {
                 let expected = await_marker(&dir, "notice-message").await?;
