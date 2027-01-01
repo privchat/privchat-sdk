@@ -2011,36 +2011,38 @@ impl LocalStore {
         let current = uid.parse::<u64>().ok();
         let mut results = Vec::with_capacity(rows.len());
         let first = &rows[0].0;
-        let mut fold = rows.len() > 1 && rows.iter().all(|(input, _)| {
+        let same_channel = rows.len() > 1 && rows.iter().all(|(input, _)| {
             input.pts > 0 && input.channel_id == first.channel_id && input.channel_type == first.channel_type
         });
+        let mut batch_cursor: Option<i64> = None;
         let mut bumps = 0_i64;
         for (index, (input, may_bump)) in rows.iter().enumerate() {
             let now = chrono::Utc::now().timestamp_millis();
             let message = Self::upsert_one_in_tx(&tx, input, now, current)?;
             let channel = input.channel_id as i64;
             let kind = input.channel_type;
-            // Check after acquiring the write transaction. A positive read
-            // cursor can reset unread mid-batch, and placeholder creation or
-            // tombstone revival can emit peer hydration at a specific row.
-            if fold && index == 0 {
-                fold = Self::timeline_statement(&tx,
-                    "SELECT EXISTS(SELECT 1 FROM channel c
+            // The first upsert takes the write lock. Nothing in this transaction
+            // changes keep_pts. Missing channels and tombstones still need per-row
+            // projection for placeholder creation, revival and peer hydration.
+            if same_channel && index == 0 {
+                batch_cursor = Self::timeline_statement(&tx,
+                    "SELECT COALESCE(e.keep_pts,0) FROM channel c
                      LEFT JOIN channel_extra e USING(channel_id,channel_type)
-                     WHERE c.channel_id=?1 AND c.channel_type=?2 AND COALESCE(c.is_deleted,0)=0
-                       AND (e.channel_id IS NULL OR e.keep_pts=0))")?
-                    .query_row(params![channel, kind], |r| r.get(0))
-                    .map_err(|e| Error::Storage(format!("timeline batch eligibility: {e}")))?;
+                     WHERE c.channel_id=?1 AND c.channel_type=?2 AND COALESCE(c.is_deleted,0)=0")?
+                    .query_row(params![channel, kind], |r| r.get(0)).optional()
+                    .map_err(|e| Error::Storage(format!("timeline batch cursor: {e}")))?;
             }
             let incoming = *may_bump && message.inserted_new && current != Some(input.from_uid);
-            let hydrate_peer = if fold {
-                // With no positive cursor, unread only increases. Select the
-                // indexed winner after the final upsert, never by arrival order.
-                bumps += i64::from(incoming);
-                if index + 1 == rows.len() {
-                    Self::project_timeline_row(&tx, current, input, message.message_id, now, Some(0), bumps)?
-                } else {
+            let hydrate_peer = if let Some(keep) = batch_cursor {
+                bumps += i64::from(incoming && input.pts > keep);
+                // A fresh insert above the cursor guarantees the indexed winner
+                // is above it too. Updates and replays lack that guarantee.
+                let defer = keep == 0 || (message.inserted_new && input.pts > keep);
+                if defer && index + 1 < rows.len() {
                     None
+                } else {
+                    Self::project_timeline_row(&tx, current, input, message.message_id, now,
+                        Some(keep), std::mem::take(&mut bumps))?
                 }
             } else {
                 let keep: Option<i64> = Self::timeline_statement(&tx,
@@ -8499,7 +8501,12 @@ mod tests {
             row(14, 333, false),
             row(13, 333, true),
         ];
-        for (keep, initial, expected) in [(0, 4, 7), (0, i32::MAX, i32::MAX), (12, 4, 1)] {
+        for (keep, initial, expected, cumulative_writes) in [
+            (0, 4, 7, [1, 2]),
+            (0, i32::MAX, i32::MAX, [1, 2]),
+            (10, 4, 7, [2, 8]), // duplicate 12 flushes the first run
+            (12, 4, 1, [4, 10]), // reset through 12, then fold 15, 14, 13
+        ] {
             let batch = test_store();
             let single = test_store();
             for store in [&batch, &single] {
@@ -8542,7 +8549,7 @@ mod tests {
                 let applied = batch.apply_timeline_batch(uid, &rows).unwrap();
                 let writes: usize = batch.conn_for_user(uid).unwrap()
                     .query_row("SELECT count(*) FROM preview_writes", [], |r| r.get(0)).unwrap();
-                assert_eq!(writes, pass * if keep == 0 { 1 } else { rows.len() });
+                assert_eq!(writes, cumulative_writes[pass - 1]);
                 for ((input, bump), got) in rows.iter().zip(applied) {
                     let want = single.apply_timeline_message(uid, input, *bump).unwrap();
                     assert_eq!(got.message.inserted_new, want.message.inserted_new);
@@ -8554,6 +8561,42 @@ mod tests {
                 assert_eq!(state(&batch).3, "body-15");
             }
         }
+    }
+
+    #[test]
+    fn positive_cursor_folds_a_full_run_but_never_loses_a_reset() {
+        let uid = "120001";
+        let store = test_store();
+        {
+            let conn = store.conn_for_user(uid).unwrap();
+            conn.execute_batch(
+                "INSERT INTO channel(channel_id,channel_type,unread_count) VALUES(444,2,8);
+                 INSERT INTO channel_extra(channel_id,channel_type,keep_pts) VALUES(444,2,100);
+                 CREATE TEMP TABLE writes(n INTEGER);
+                 CREATE TEMP TRIGGER preview AFTER UPDATE OF last_local_message_id ON channel
+                 BEGIN INSERT INTO writes VALUES(NEW.unread_count); END;"
+            ).unwrap();
+        }
+        let row = |id: u64| (UpsertRemoteMessageInput {
+            server_message_id: id, pts: id as i64, order_seq: id as i64,
+            channel_id: 444, channel_type: 2, from_uid: 333, status: 2,
+            content: format!("body-{id}"), ..Default::default()
+        }, true);
+        let rows: Vec<_> = (101..101 + crate::timeline_batch::LIMIT as u64).rev().map(row).collect();
+        store.apply_timeline_batch(uid, &rows).unwrap();
+        let conn = store.conn_for_user(uid).unwrap();
+        let (writes, unread): (i64, i64) = conn.query_row(
+            "SELECT count(*),max(n) FROM writes", [], |r| Ok((r.get(0)?, r.get(1)?))
+        ).unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(unread, 8 + rows.len() as i64);
+        drop(conn);
+        // Force the winner below the new cursor, then move above it in one transaction.
+        store.conn_for_user(uid).unwrap().execute(
+            "UPDATE channel_extra SET keep_pts=200 WHERE channel_id=444", []
+        ).unwrap();
+        store.apply_timeline_batch(uid, &[row(150), row(203), row(201)]).unwrap();
+        assert_eq!(store.get_channel_by_id(uid, 444).unwrap().unwrap().unread_count, 2);
     }
 
     #[test]
