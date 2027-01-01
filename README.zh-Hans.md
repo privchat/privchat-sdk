@@ -247,4 +247,4 @@ SDK 使用 `SdkError` 枚举统一错误类型，FFI 层包装为 `PrivchatFfiEr
 
 ### MsgTrans 2.1
 
-同级 msgtrans 使用 `bc3f58e` 或兼容的 2.1 版本。线协议 v1 的固定头和 FlatBuffers 正文之间可携带独立的 metadata 字节。常规客户端请求默认留空，认证和业务字段继续使用既有消息结构。Gate 来源、租约和转发上下文仅供可信服务链路使用。运行 `cargo test --locked -p privchat-sdk --test msgtrans_metadata` 验证。
+同级 msgtrans 使用 `77fa68e` 或已包含 TCP 写完成前排空 TLS 缓冲区修复的兼容 2.1 版本。线协议 v1 的固定头和 FlatBuffers 正文之间可携带独立的 metadata 字节。常规客户端请求默认留空，认证和业务字段继续使用既有消息结构。Gate 来源、租约和转发上下文仅供可信服务链路使用。运行 `cargo test --locked -p privchat-sdk --test msgtrans_metadata` 验证。
