@@ -13091,6 +13091,22 @@ impl State {
         let _ = std::fs::remove_file(cache_path.with_extension("sealed.json"));
     }
 
+    // Each upload owns a separate file and reads its chunks sequentially.
+    fn read_upload_piece(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut reader = file;
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(buf)
+        }
+    }
+
     /// 分片上传：查缺口 → 逐片传 → complete（RESUMABLE_UPLOAD_SPEC §3 / §5 / §6）。
     ///
     /// 🔴 **每一轮都以服务端的 `missing` 为准**。本地记账只是乐观估计，一旦对不上
@@ -13142,8 +13158,7 @@ impl State {
         let read_piece = |offset: u64, len: u64| -> Result<Vec<u8>> {
             let mut buf = vec![0u8; len as usize];
             if let Some(f) = file.as_ref() {
-                use std::os::unix::fs::FileExt;
-                if f.read_exact_at(&mut buf, offset).is_ok() {
+                if Self::read_upload_piece(f, offset, &mut buf).is_ok() {
                     return Ok(buf);
                 }
             }
@@ -13279,8 +13294,7 @@ impl State {
         let read_piece = |offset: u64, len: u64| -> Result<Vec<u8>> {
             let mut buf = vec![0u8; len as usize];
             if let Some(f) = file.as_ref() {
-                use std::os::unix::fs::FileExt;
-                if f.read_exact_at(&mut buf, offset).is_ok() {
+                if Self::read_upload_piece(f, offset, &mut buf).is_ok() {
                     return Ok(buf);
                 }
             }
