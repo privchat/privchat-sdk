@@ -4317,6 +4317,7 @@ fn plan_anti_entropy_page(
 mod actor_timing;
 mod health_probe;
 mod timeline_batch;
+mod route_binding;
 
 fn timeline_foreground_rpc(route: &str) -> bool {
     matches!(route, routes::sync::GET_CHANNEL_PTS | routes::sync::SUBMIT)
@@ -4424,6 +4425,7 @@ struct State {
     /// 里显式 bump；actor loop 收到 `InboundFrame` / `InboundDisconnected` 时比对，
     /// 丢弃上一 epoch 遗留在 mpsc 通道里的帧，做到"冻结旧 inbound"。
     inbound_epoch: u64,
+    route_binding: Option<Arc<route_binding::Binding>>,
     // One recovery wake per authenticated connection. Reconnects preserve session_epoch.
     outbound_wake: Option<(u64, u64)>,
     /// 最近一次**成功**完成 resume sync 的 (inbound_epoch, 完成时刻)。
@@ -4836,6 +4838,7 @@ impl State {
             SessionState::Connected | SessionState::LoggedIn | SessionState::Authenticated => {
                 let from = self.session_state.as_connection_state();
                 self.session_state = SessionState::New;
+                self.route_binding = None;
                 self.transport = None;
                 // Transport went away — if the caller still wants auto-reconnect,
                 // arm an immediate retry (backoff will stretch out on repeated failure).
@@ -5634,6 +5637,7 @@ impl State {
     /// 注意顺序：先撤销自动重连意图，再推进 epoch 作废在途帧，最后清数据——
     /// 反过来做的话，清完的结构会被仍在运行的旧任务重新写脏。
     fn reset_session_scoped_state(&mut self, now_ms: i64) {
+        self.route_binding = None;
         self.receive_pipeline = ReceivePipeline::default();
         self.convergence_run = None;
         self.should_auto_reconnect = false;
@@ -5699,6 +5703,7 @@ impl State {
         &mut self,
         payload: Bytes,
         biz_type: u8,
+        rpc_route: Option<&str>,
         timeout: Duration,
         context: &str,
     ) -> Result<Bytes> {
@@ -5737,6 +5742,12 @@ impl State {
             }
         };
         let opt = RequestOptions::new().biz_type(biz_type).timeout(timeout);
+        let opt = if biz_type == MessageType::RpcRequest as u8 {
+            let route = rpc_route.ok_or_else(|| Error::InvalidState("missing RPC route".into()))?;
+            route_binding::options(&transport, self.route_binding.as_ref().map(Arc::downgrade), route, opt).await?
+        } else {
+            opt
+        };
         match transport.request_with_options(payload, opt).await {
             Ok(raw) => {
                 if biz_type == MessageType::RpcRequest as u8 && rpc_logs_enabled() {
@@ -8896,6 +8907,7 @@ impl State {
             if actor_logs_enabled() {
                 eprintln!("[SDK.actor] connect: found stale transport, rebuilding");
             }
+            self.route_binding = None;
             self.transport = None;
         }
         let endpoints = self.config.endpoints.clone();
@@ -9064,6 +9076,7 @@ impl State {
                 .await
                 .map_err(|e| Error::from_transport("disconnect", e))?;
         }
+        self.route_binding = None;
         self.transport = None;
         Ok(())
     }
@@ -9205,6 +9218,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::RpcRequest as u8,
+                Some(&req.route),
                 timeout,
                 "rpc login",
             )
@@ -9285,6 +9299,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::RpcRequest as u8,
+                Some(&req.route),
                 timeout,
                 "rpc register",
             )
@@ -9369,15 +9384,16 @@ impl State {
         };
         let payload = encode_message(&req)
             .map_err(|e| Error::Serialization(format!("encode auth request: {e}")))?;
-        let raw = self
-            .request_bytes(
-                Bytes::from(payload),
-                MessageType::AuthorizationRequest as u8,
-                timeout,
-                "auth request",
-            )
-            .await?;
-        let auth_resp: AuthorizationResponse = decode_message(&raw)
+        self.route_binding = None;
+        let transport = self.transport.clone().ok_or_else(|| self.network_disconnected_error())?;
+        let offer = route_binding::offer(&transport).await?;
+        let mut opts = RequestOptions::new().biz_type(MessageType::AuthorizationRequest as u8).timeout(timeout);
+        if let Some(proposal) = &offer {
+            opts = opts.metadata(Bytes::from(proposal.metadata()));
+        }
+        let packet = transport.request_packet_with_options(Bytes::from(payload), opts).await
+            .map_err(|e| self.handle_transport_request_error("auth request", e))?;
+        let auth_resp: AuthorizationResponse = decode_message(packet.payload())
             .map_err(|e| Error::Serialization(format!("decode auth response: {e}")))?;
         if !auth_resp.success {
             // 把服务端 error_code（u32）塞进 message 前缀 `[<code>] ...`，供上层 auth_kind() 解出。
@@ -9388,6 +9404,13 @@ impl State {
                 .unwrap_or_else(|| "authorization failed".to_string());
             return Err(Error::Auth(format!("[{}] {}", code, message)));
         }
+        let binding = match route_binding::confirm(&transport, offer, &packet).await {
+            Ok(binding) => binding,
+            Err(e) => {
+                let _ = self.disconnect().await;
+                return Err(e);
+            }
+        };
         let uid = user_id.to_string();
         // 换人了：旧账号的会话作用域状态一律作废（与 SwitchLocalAccount 的 ④ 同一套清理）。
         //
@@ -9403,9 +9426,18 @@ impl State {
         // authenticate() 的职责只是用当前 access_token 握手；不应覆盖 login/register 写入的
         // refresh_token 或过期时间。若该用户已有会话，原子更新 access_token 与设备绑定；否则才走
         // save_login（用于外部认证首次 handshake，无 refresh_token）。
-        self.bootstrap_completed = self.storage
+        self.bootstrap_completed = match self.storage
             .commit_authenticated(user_id, token_for_persist, device_id_for_persist)
-            .await?;
+            .await {
+                Ok(completed) => completed,
+                Err(e) => {
+                    if binding.is_some() {
+                        let _ = self.disconnect().await;
+                    }
+                    return Err(e);
+                }
+            };
+        self.route_binding = binding;
         self.current_uid = Some(uid);
         // The same handshake also restores a dropped transport. Only the
         // explicit Authenticate command establishes a new session epoch.
@@ -9459,6 +9491,7 @@ impl State {
                 .request_bytes(
                     Bytes::from(payload),
                     MessageType::RpcRequest as u8,
+                    Some(&request.route),
                     timeout,
                     "rpc sync_entities",
                 )
@@ -9577,6 +9610,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::RpcRequest as u8,
+                Some(&ready_rpc.route),
                 timeout,
                 "rpc session_ready",
             )
@@ -9629,6 +9663,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::RpcRequest as u8,
+                Some(&request.route),
                 timeout,
                 "rpc get_difference",
             )
@@ -9672,6 +9707,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::RpcRequest as u8,
+                Some(&request.route),
                 timeout,
                 "rpc get_channel_pts",
             )
@@ -9890,6 +9926,7 @@ impl State {
         let timeout = self.timeout();
         let content = extra.to_string();
         let thumbnail_file_id = Self::extract_thumbnail_file_id(extra);
+        let binding = self.route_binding.as_ref().map(Arc::downgrade);
         let actor_tx = self.actor_tx.clone();
         let session_epoch = self.session_epoch;
 
@@ -9913,7 +9950,7 @@ impl State {
                 // 投影反复触发，等于永远重试下去。
                 let mut resolved = None;
                 for attempt in 0..3u64 {
-                    match State::resolve_thumbnail_ticket_detached(transport, file_id, timeout)
+                    match State::resolve_thumbnail_ticket_detached(transport, binding.clone(), file_id, timeout)
                         .await
                     {
                         Ok(ticket) => {
@@ -10663,10 +10700,11 @@ impl State {
                     limit: Some(200),
                 };
                 let wait = self.timeout().min(Duration::from_millis(150));
+                let binding = self.route_binding.as_ref().map(Arc::downgrade);
                 let (done, speculative) = tokio::join!(
                     self.resume_channel_difference_from(id, kind, first.local_pts, None),
                     Self::rpc_call_typed_detached::<_, GetDifferenceResponse>(
-                        &transport, routes::sync::GET_DIFFERENCE, &request, wait
+                        &transport, binding, routes::sync::GET_DIFFERENCE, &request, wait
                     )
                 );
                 messages_applied += done?;
@@ -11904,6 +11942,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::RpcRequest as u8,
+                Some(&request.route),
                 timeout,
                 "rpc batch_get_presence",
             )
@@ -11949,6 +11988,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::RpcRequest as u8,
+                Some(&request.route),
                 timeout,
                 "rpc send_typing",
             )
@@ -12005,6 +12045,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::SubscribeRequest as u8,
+                None,
                 timeout,
                 "subscribe_channel",
             )
@@ -12050,6 +12091,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::TransferRequest as u8,
+                None,
                 timeout,
                 "transfer_channel",
             )
@@ -12076,6 +12118,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::SubscribeRequest as u8,
+                None,
                 timeout,
                 "unsubscribe_channel",
             )
@@ -12130,6 +12173,7 @@ impl State {
                 .request_bytes(
                     Bytes::from(payload),
                     MessageType::SubscribeRequest as u8,
+                    None,
                     timeout,
                     "replay_subscribe",
                 )
@@ -12309,6 +12353,7 @@ impl State {
     /// 只会在每次投影、每次重开 App 时再来一轮。
     async fn resolve_thumbnail_ticket_detached(
         transport: &TransportClient,
+        binding: Option<std::sync::Weak<route_binding::Binding>>,
         thumbnail_file_id: u64,
         timeout: Duration,
     ) -> Result<ResolvedFileDownload> {
@@ -12317,7 +12362,7 @@ impl State {
             user_id: 0,
         };
         let resp: FileGetUrlResponse =
-            Self::rpc_call_typed_detached(transport, routes::file::GET_URL, &req, timeout).await?;
+            Self::rpc_call_typed_detached(transport, binding, routes::file::GET_URL, &req, timeout).await?;
         if resp.file_url.trim().is_empty() {
             return Err(Error::Serialization(
                 "decode file/get_url response: missing file_url".to_string(),
@@ -14518,6 +14563,7 @@ impl State {
             .request_bytes(
                 Bytes::from(payload),
                 MessageType::RpcRequest as u8,
+                Some(&request.route),
                 timeout,
                 &request_context,
             )
@@ -14554,6 +14600,7 @@ impl State {
     /// 把它一起搬出去就等于让后台工作去裁决连接状态，那是本末倒置。
     async fn rpc_call_typed_detached<Req, Resp>(
         transport: &TransportClient,
+        binding: Option<std::sync::Weak<route_binding::Binding>>,
         route: &str,
         body: &Req,
         timeout: Duration,
@@ -14573,6 +14620,7 @@ impl State {
         let opt = RequestOptions::new()
             .biz_type(MessageType::RpcRequest as u8)
             .timeout(timeout);
+        let opt = route_binding::options(transport, binding, route, opt).await?;
         let raw = transport
             .request_with_options(Bytes::from(payload), opt)
             .await
@@ -15144,6 +15192,7 @@ impl PrivchatSdk {
                 next_reconnect_at: None,
                 auth_terminal_fired: false,
                 inbound_epoch: 0,
+                route_binding: None,
                 outbound_wake: None,
                 last_resume_synced: None,
                 pending_focus_catchup: None,
@@ -18522,6 +18571,7 @@ impl PrivchatSdk {
                                         "[SDK.actor] switch_local_account: disconnect old session failed: {e}"
                                     );
                                 }
+                                state.route_binding = None;
                                 state.transport = None;
 
                                 // ⑤ 提交内存状态。
@@ -22868,6 +22918,7 @@ mod tests {
             next_reconnect_at: None,
             auth_terminal_fired: false,
             inbound_epoch: 0,
+            route_binding: None,
             outbound_wake: None,
             last_resume_synced: None,
             pending_focus_catchup: None,

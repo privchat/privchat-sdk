@@ -260,9 +260,17 @@ The Rust SDK inherits the compiler/runtime pair from the sibling
 
 ### MsgTrans 2.1
 
-Use sibling `msgtrans` revision `77fa68e` or a compatible 2.1 checkout that flushes TLS records before reporting TCP write completion.
+Use sibling `msgtrans` revision `f13eefe` and `privchat-protocol` revision `6dd4c12`
+or compatible checkouts with full response packets and the generated route table.
 Transport metadata is opaque context between the fixed v1 header and the
 FlatBuffers payload. Normal client requests leave it empty. Auth credentials
 and application fields stay in the protocol body. Gate forwarding metadata
 is reserved for trusted service links. Run
 `cargo test --locked -p privchat-sdk --test msgtrans_metadata`.
+
+The optional Rust feature `rpc-route-v1` proposes the full public RPC table in
+authorization metadata. A peer that does not confirm keeps legacy framing.
+Only a matching confirmation enables per-request method IDs. A partial or
+malformed confirmation closes the connection. This feature is off by default.
+Test the exchange with
+`cargo test --locked -p privchat-sdk --features rpc-route-v1 --lib route_binding`.
