@@ -7564,6 +7564,7 @@ impl State {
                 {
                     let mut inputs = Vec::with_capacity(chunk.len());
                     let mut effects = Vec::with_capacity(chunk.len());
+                    let mut realtime_pts = Vec::new();
                     for item in chunk {
                         let payload = item
                             .payload
@@ -7695,6 +7696,11 @@ impl State {
                         let may_bump = bump_unread_on_incoming
                             && !from_self
                             && message_type != ContentMessageType::System.as_u32() as i32;
+                        // Only an explicit server sequence on a live materialized message
+                        // proves a commit. Entity versions and history are not checkpoints.
+                        if bump_unread_on_incoming && message_sync.pts.is_some() && pts > 0 {
+                            realtime_pts.push((channel_id, channel_type, pts as u64));
+                        }
                         inputs.push((input, may_bump));
                         effects.push((item, timestamp, from_self));
                     }
@@ -7709,7 +7715,7 @@ impl State {
                     for (input, _) in &inputs {
                         self.evict_channel_cache(Self::cache_key(input.channel_id, input.channel_type));
                     }
-                    let (results, delivered) = self.storage.apply_timeline_batch(inputs, suffix).await?;
+                    let (results, delivered) = self.storage.apply_timeline_batch(inputs, suffix, realtime_pts).await?;
                     if !delivered.is_empty() {
                         if timing.is_some() {
                             eprintln!("timeline_receipt_batch {} {}", results.len(), delivered.len());
@@ -26854,6 +26860,39 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn realtime_message_only_bumps_unread_after_local_read_cursor() {
         check_recovered_unread(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn live_checkpoint_requires_contiguous_materialized_server_sequences() {
+        let (mut state, dir) = new_seeded_state("live-checkpoint").await;
+        let id = 96020;
+        let item = |mid: u64, pts: Option<u64>| SyncEntityItem {
+            entity_id: mid.to_string(),
+            version: pts.unwrap_or(5),
+            deleted: false,
+            payload: Some(serde_json::json!({
+                "server_message_id":mid, "channel_id":id, "channel_type":2,
+                "from_uid":20001, "message_type":0, "content":"test", "pts":pts
+            })),
+        };
+        for (items, live, expected, observed) in [
+            (vec![item(201, Some(1)), item(203, Some(3))], true, 1, 3),
+            (vec![item(203, Some(3))], true, 1, 3),
+            (vec![item(202, Some(2))], true, 3, 3),
+            (vec![item(204, Some(4))], false, 3, 3),
+            (vec![item(204, Some(4))], true, 4, 4),
+            (vec![item(205, None), item(206, Some(0))], true, 4, 4),
+            (vec![item(207, Some(1000))], true, 4, 1000),
+            (vec![item(208, Some(5))], true, 5, 1000),
+        ] {
+            state.apply_sync_entities("message", None, &items, live).await.unwrap();
+            let snap = state.channel_sync_snapshot(id, 2).await.unwrap();
+            assert_eq!((snap.local_pts, snap.server_pts), (expected, Some(observed)));
+            assert_eq!(snap.needs_sync(), expected != observed);
+        }
+        assert_eq!(state.load_resume_channel_pts(id, 1).await, None);
+        state.storage.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "current_thread")]

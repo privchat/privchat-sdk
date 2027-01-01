@@ -17,6 +17,10 @@ pub async fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Vec<_>>()
         .try_into()
         .map_err(|_| "bad fixture")?;
+    let (channel, kind) = match channel.strip_prefix("group:") {
+        Some(id) => (id, 2u8),
+        None => (channel, 1u8),
+    };
     let id = channel.parse::<u64>()?;
     let sdk = PrivchatSdk::new(PrivchatConfig {
         endpoints: vec![ServerEndpoint {
@@ -34,23 +38,43 @@ pub async fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let login = sdk
         .login(name.into(), password.into(), privchat_sdk::new_device_id())
         .await?;
-    sdk.authenticate(login.user_id, login.token, login.device_id)
+    sdk.authenticate(login.user_id, login.token.clone(), login.device_id.clone())
         .await?;
     sdk.run_bootstrap_sync().await?;
-    sdk.subscribe_channel(id, 1, None).await?;
-    for _ in 0..480 {
+    sdk.subscribe_channel(id, kind, None).await?;
+    for _ in 0..1800 {
+        if kind == 2 && dir.join("pause").exists() {
+            fs::remove_file(dir.join("pause"))?;
+            sdk.disconnect().await?;
+            fs::write(dir.join("paused"), "1")?;
+            for _ in 0..900 {
+                if dir.join("resume").exists() || dir.join("done").exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            fs::remove_file(dir.join("resume"))?;
+            sdk.connect().await?;
+            sdk.authenticate(login.user_id, login.token.clone(), login.device_id.clone())
+                .await?;
+            sdk.run_bootstrap_sync().await?;
+            sdk.subscribe_channel(id, kind, None).await?;
+        }
         if dir.join("reply").exists() {
             fs::remove_file(dir.join("reply"))?;
             sdk.send_link_message(privchat_sdk::LinkMessageInput {
                 channel_id: id,
-                channel_type: 1,
+                channel_type: kind.into(),
                 from_uid: login.user_id,
                 url: "https://example.org/mono".into(),
                 ..Default::default()
             })
             .await?;
         }
-        let page = sdk.read_local_channels(vec![(id, 1)], 40).await?.remove(0);
+        let page = sdk
+            .read_local_channels(vec![(id, kind.into())], 40)
+            .await?
+            .remove(0);
         let mut ids = page
             .messages
             .iter()

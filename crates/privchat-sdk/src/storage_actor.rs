@@ -105,6 +105,7 @@ enum StorageCmd {
     ApplyTimelineBatch {
         rows: Vec<(UpsertRemoteMessageInput, bool)>,
         receipts: Vec<(u64, u64)>,
+        realtime_pts: Vec<(u64, i32, u64)>,
         resp: oneshot::Sender<Result<TimelineResult>>,
     },
     UpsertRemoteMessageWithResult {
@@ -827,9 +828,10 @@ impl StorageHandle {
         &self,
         rows: Vec<(UpsertRemoteMessageInput, bool)>,
         receipts: Vec<(u64, u64)>,
+        realtime_pts: Vec<(u64, i32, u64)>,
     ) -> Result<TimelineResult> {
         let (resp, rx) = oneshot::channel();
-        self.tx.send(StorageCmd::ApplyTimelineBatch { rows, receipts, resp })
+        self.tx.send(StorageCmd::ApplyTimelineBatch { rows, receipts, realtime_pts, resp })
             .map_err(|_| Error::ActorClosed)?;
         rx.await.map_err(|_| Error::ActorClosed)?
     }
@@ -2347,7 +2349,7 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
         StorageCmd::GetMessageById { message_id, resp } => {
             with_uid!(resp, |uid| store.get_message_by_id(&uid, message_id));
         }
-        StorageCmd::ApplyTimelineBatch { rows, receipts, resp } => {
+        StorageCmd::ApplyTimelineBatch { rows, receipts, realtime_pts, resp } => {
             with_uid!(resp, |uid| store.apply_timeline_with_receipts(&uid, &rows, &receipts)
                 .or_else(|err| {
                     // Rollback released the account connection. Isolate a bad receipt
@@ -2355,8 +2357,11 @@ fn handle_single_cmd(store: &LocalStore, cmd: StorageCmd) {
                     if receipts.is_empty() { return Err(err); }
                     store.apply_timeline_batch(&uid, &rows).map(|v| (v, Vec::new()))
                 })
-                .map(|(applied, delivered)| {
-                    (rows.into_iter().map(|(input, _)| input).zip(applied).collect(), delivered)
+                .and_then(|(applied, delivered)| {
+                    // Serialized after SQLite commit, before the actor acknowledges this batch.
+                    // A crash between stores can only leave the cursor behind (safe replay).
+                    store.checkpoint_live(&uid, realtime_pts)?;
+                    Ok((rows.into_iter().map(|(input, _)| input).zip(applied).collect(), delivered))
                 }));
         }
         StorageCmd::UpsertRemoteMessageWithResult { input, resp } => {

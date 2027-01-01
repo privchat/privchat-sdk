@@ -6137,6 +6137,69 @@ impl LocalStore {
         hex::encode(result)
     }
 
+    /// Only called by the single storage writer after successful timeline commit.
+    /// Keep a bounded window of committed out-of-order pushes. A larger hole
+    /// leaves server > local for the existing difference repair path.
+    pub(crate) fn checkpoint_live(&self, uid: &str, rows: Vec<(u64, i32, u64)>) -> Result<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tree = self.account_tree(uid, ACCOUNT_TREE_KV)?;
+        let mut channels = BTreeMap::<_, BTreeSet<_>>::new();
+        for (id, kind, pts) in rows {
+            channels.entry((id, kind)).or_default().insert(pts);
+        }
+        let mut writes = sled::Batch::default();
+        let mut changed = false;
+        for ((id, kind), mut pts) in channels {
+            let local = crate::State::resume_channel_pts_key(id, kind);
+            let server = crate::State::server_pts_key(id, kind);
+            let pending = format!("__live_pts_v1__:{kind}:{id}");
+            let previous = Self::read_channel_pts(&tree, &local)?.unwrap_or(0);
+            let observed = Self::read_channel_pts(&tree, &server)?.unwrap_or(0);
+            let saved = tree.get(pending.as_bytes())
+                .map_err(|e| Error::Storage(format!("read live PTS: {e}")))?;
+            if let Some(bytes) = saved.as_ref() {
+                // Hints are optional. Never trust a malformed or oversized window.
+                if bytes.len() <= 64 * 8 && bytes.len() % 8 == 0 {
+                    pts.extend(bytes.chunks_exact(8).map(|b| u64::from_be_bytes(b.try_into().unwrap())));
+                }
+            }
+            let mut through = previous;
+            let mut head = observed.max(previous);
+            let mut future = Vec::new();
+            for point in pts {
+                head = head.max(point);
+                if through.checked_add(1) == Some(point) {
+                    through = point;
+                } else if point > through && point - through <= 64 {
+                    future.extend_from_slice(&point.to_be_bytes());
+                }
+            }
+            if through > previous {
+                writes.insert(local.as_bytes(), through.to_string().into_bytes());
+                changed = true;
+            }
+            if head > observed {
+                writes.insert(server.as_bytes(), head.to_string().into_bytes());
+                changed = true;
+            }
+            if saved.as_deref().unwrap_or_default() != future.as_slice() {
+                if future.is_empty() {
+                    writes.remove(pending.as_bytes());
+                } else {
+                    writes.insert(pending.as_bytes(), future);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            tree.apply_batch(writes).map_err(|e| Error::Storage(format!("checkpoint live PTS: {e}")))?;
+        }
+        Ok(())
+    }
+
     fn read_channel_pts(tree: &sled::Tree, key: &str) -> Result<Option<u64>> {
         let Some(bytes) = tree.get(key.as_bytes())
             .map_err(|e| Error::Storage(format!("read channel PTS: {e}")))? else {
