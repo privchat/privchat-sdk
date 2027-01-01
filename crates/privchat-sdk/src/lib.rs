@@ -4152,7 +4152,13 @@ impl ConvergenceRun {
     }
 
     fn initial_delay_ms(&self, network: NetworkHint) -> i64 {
-        if self.fast_bootstrap(network) { 750 } else { 5_000 }
+        // Authentication already used jittered reconnect backoff. Start the bounded
+        // resume scan promptly; preserve the metered/offline grace and bootstrap budget.
+        match (self, network) {
+            (_, NetworkHint::Offline | NetworkHint::Cellular) => 5_000,
+            (Self::Resume(_), _) => 250,
+            (Self::Bootstrap, _) => 750,
+        }
     }
 }
 
@@ -23007,7 +23013,7 @@ mod tests {
     }
 
     #[test]
-    fn faster_bootstrap_keeps_resume_and_metered_backoff() {
+    fn resume_scan_starts_promptly_only_on_unmetered_or_unknown_links() {
         use super::{ConvergenceRun, NetworkHint::*};
         for network in [Wifi, Ethernet, Unknown, Offline, Cellular] {
             let fast = matches!(network, Wifi | Ethernet | Unknown);
@@ -23015,7 +23021,7 @@ mod tests {
             assert_eq!(ConvergenceRun::Bootstrap.initial_delay_ms(network), if fast { 750 } else { 5000 });
             let resume = ConvergenceRun::Resume(Default::default());
             assert!(!resume.fast_bootstrap(network));
-            assert_eq!(resume.initial_delay_ms(network), 5000);
+            assert_eq!(resume.initial_delay_ms(network), if fast { 250 } else { 5000 });
         }
     }
 

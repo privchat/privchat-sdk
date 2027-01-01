@@ -2087,6 +2087,13 @@ impl LocalStore {
                (last_local_message_id,last_msg_timestamp,last_msg_content,unread_count) = (
                  SELECT m.id,m.created_at,COALESCE(m.content,''),
                         CASE WHEN m.pts > 0 AND m.pts <= ?3 THEN 0
+                             -- Login pushes from the system account can overlap an already
+                             -- counted channel snapshot. Bound only the new increment, never
+                             -- reduce a snapshot when the local timeline is still partial.
+                             WHEN ?4 > 0 AND ?2 = ?6 AND m.from_uid = ?7 AND m.pts > 0
+                               THEN MIN(2147483647, MAX(COALESCE(channel.unread_count,0),
+                                    MIN(m.pts - MAX(0,COALESCE(?3,0)),
+                                        MAX(0,COALESCE(channel.unread_count,0)) + ?4)))
                              ELSE MIN(2147483647, MAX(0,COALESCE(channel.unread_count,0)) + ?4) END
                  FROM message m WHERE m.channel_id=?1 AND m.channel_type=?2
                  ORDER BY COALESCE(m.pts,0) DESC,
@@ -2094,7 +2101,8 @@ impl LocalStore {
                           COALESCE(m.server_message_id,0) DESC, m.id DESC LIMIT 1
                ), updated_at=?5
              WHERE channel_id=?1 AND channel_type=?2 AND COALESCE(is_deleted,0)=0")?
-            .execute(params![channel, kind, keep, bump, now]).map_err(|e| Error::Storage(format!("timeline preview: {e}")));
+            .execute(params![channel, kind, keep, bump, now,
+                crate::ChannelType::Direct.as_wire() as i32, crate::SYSTEM_ACCOUNT_UID as i64]).map_err(|e| Error::Storage(format!("timeline preview: {e}")));
         let mut hydrate_peer = None;
         if project()? == 0 {
             let peer = (kind == crate::ChannelType::Direct.as_wire() as i32
@@ -8660,6 +8668,32 @@ mod tests {
         ).unwrap();
         store.apply_timeline_batch(uid, &[row(150), row(203), row(201)]).unwrap();
         assert_eq!(store.get_channel_by_id(uid, 444).unwrap().unwrap().unread_count, 2);
+    }
+
+    #[test]
+    fn system_snapshot_and_live_tail_share_one_unread_slot() {
+        let uid = "120001";
+        let store = test_store();
+        store.conn_for_user(uid).unwrap().execute_batch(
+            "INSERT INTO channel(channel_id,channel_type,unread_count,version)
+             VALUES(440,1,6,1),(441,1,4,1);
+             INSERT INTO channel_extra(channel_id,channel_type,keep_pts) VALUES(441,1,2);"
+        ).unwrap();
+        let row = |channel: u64, pts: i64| (UpsertRemoteMessageInput {
+            server_message_id: channel * 100 + pts as u64, pts, order_seq: pts,
+            channel_id: channel, channel_type: 1, from_uid: crate::SYSTEM_ACCOUNT_UID,
+            status: 2, content: "login".into(), timestamp: 1700000000000 + pts,
+            ..Default::default()
+        }, true);
+        let count = |id| store.get_channel_by_id(uid, id).unwrap().unwrap().unread_count;
+        store.apply_timeline_batch(uid, &[row(440,6)]).unwrap();
+        assert_eq!(count(440), 6);
+        store.apply_timeline_batch(uid, &[row(440,6),row(440,7)]).unwrap();
+        assert_eq!(count(440), 7);
+        store.apply_timeline_batch(uid, &[row(441,5)]).unwrap();
+        assert_eq!(count(441), 4); // partial materialization must preserve baseline
+        store.apply_timeline_batch(uid, &[row(441,6),row(441,7)]).unwrap();
+        assert_eq!(count(441), 5);
     }
 
     #[test]
