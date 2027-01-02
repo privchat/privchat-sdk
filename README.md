@@ -268,6 +268,13 @@ and application fields stay in the protocol body. Gate forwarding metadata
 is reserved for trusted service links. Run
 `cargo test --locked -p privchat-sdk --test msgtrans_metadata`.
 
+The optional Rust feature `rpc-route-v2` offers the full public table and
+accepts a verified subset from Gate. Selected RPCs carry a method ID. All
+other RPCs retain the ordinary Msg path on the same connection. The selection
+expires with the authenticated transport. A failed selected call never retries
+without metadata. This feature takes precedence when both versions are enabled.
+Without either feature the SDK sends no offer.
+
 The optional Rust feature `rpc-route-v1` proposes the full public RPC table in
 authorization metadata. A peer that does not confirm keeps legacy framing.
 Only a matching confirmation enables per-request method IDs. A partial or

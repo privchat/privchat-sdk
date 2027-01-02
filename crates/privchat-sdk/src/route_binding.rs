@@ -17,6 +17,11 @@ async fn generation(client: &TransportClient) -> Result<u64> {
 }
 
 pub(super) async fn offer(client: &TransportClient) -> Result<Option<Offer>> {
+    if cfg!(feature = "rpc-route-v2") {
+        return Offer::selective(generation(client).await?, REQUEST_IDS)
+            .map(Some)
+            .map_err(|_| Error::InvalidState("invalid RPC table".into()));
+    }
     if !cfg!(feature = "rpc-route-v1") {
         return Ok(None);
     }
@@ -64,9 +69,12 @@ pub(super) async fn options(
         .ok_or_else(|| Error::InvalidState("expired RPC route binding".into()))?;
     let tag = active
         .session
-        .request_metadata(generation, path)
+        .dispatch_metadata(generation, path)
         .map_err(|_| Error::InvalidState("RPC method unavailable on this connection".into()))?;
-    Ok(options.metadata(Bytes::copy_from_slice(&tag)))
+    Ok(match tag {
+        Some(tag) => options.metadata(Bytes::copy_from_slice(&tag)),
+        None => options,
+    })
 }
 
 #[cfg(test)]
@@ -90,7 +98,14 @@ mod tests {
                 if p.biz_type() == 1 {
                     let mut ack = p.metadata().to_vec();
                     if !ack.is_empty() {
-                        ack[0] = 0x92;
+                        if ack[0] == 0x93 {
+                            ack.truncate(35);
+                            ack[0] = 0x94;
+                            ack[1..3].copy_from_slice(&34u16.to_be_bytes());
+                            ack.extend_from_slice(&88u16.to_be_bytes());
+                        } else {
+                            ack[0] = 0x92;
+                        }
                         match self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
                             0 => (),
                             1 => ack.clear(),
@@ -149,13 +164,17 @@ mod tests {
         let client = Arc::new(client);
         let (mut state, _dir) = crate::tests::new_seeded_state("rpc-route").await;
         state.transport = Some(client.clone());
-        let enabled = cfg!(feature = "rpc-route-v1");
+        let selective = cfg!(feature = "rpc-route-v2");
+        let enabled = selective || cfg!(feature = "rpc-route-v1");
         state
             .authenticate(10001, "token".into(), "device".into())
             .await
             .unwrap();
         let proposal = rx.try_recv().unwrap();
-        assert_eq!(proposal.first().copied(), enabled.then_some(0x90));
+        assert_eq!(
+            proposal.first().copied(),
+            enabled.then_some(if selective { 0x93 } else { 0x90 })
+        );
         let old = state.route_binding.as_ref().map(Arc::downgrade);
         assert_eq!(old.is_some(), enabled);
         state
@@ -181,18 +200,20 @@ mod tests {
         .unwrap();
         assert_eq!(
             rx.try_recv().unwrap(),
-            if enabled {
+            if enabled && !selective {
                 vec![0x91, 0, 2, 0, 105]
             } else {
                 vec![]
             }
         );
-        if enabled {
+        if enabled && !selective {
             assert!(state
                 .rpc_call_json("config/get".into(), serde_json::json!({}))
                 .await
                 .is_err());
             assert!(rx.try_recv().is_err());
+        }
+        if enabled {
             state
                 .authenticate(10001, "token".into(), "device".into())
                 .await

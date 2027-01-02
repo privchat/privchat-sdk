@@ -11,6 +11,7 @@ description = "Core Rust SDK for the PrivChat messaging platform"
 [features]
 # Optional metadata negotiation on an authenticated transport.
 rpc-route-v1 = []
+rpc-route-v2 = []
 # Off until large-account P95 and foreground latency pass on devices.
 experimental-wide-pts-heads = []
 

@@ -16368,7 +16368,9 @@ impl PrivchatSdk {
                                 let _ = resp.send(Err(e));
                                 continue;
                             }
-                            Ok(AuthenticateTransportPlan::UseCurrent) => false,
+                            // A confirmed Gate route set is immutable for the life of its transport.
+                            // Reuse the normal teardown, subscription replay and catch-up path.
+                            Ok(AuthenticateTransportPlan::UseCurrent) => state.route_binding.is_some(),
                             Ok(AuthenticateTransportPlan::ReconnectTransport) => true,
                         };
                         let mut driver = ActorAuthenticateRetryDriver {

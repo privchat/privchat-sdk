@@ -43,6 +43,14 @@ impl TestPhases {
         let mut metrics = PhaseMetrics::default();
 
         for key in ["alice", "bob", "charlie"] {
+            if std::env::var("PRIVCHAT_VERIFY_SELECTIVE_RPC").as_deref() == Ok("1") {
+                let privacy = manager.privacy_get(key).await?;
+                if privacy.user_id != manager.user_id(key)? {
+                    return Err(std::io::Error::other("wrong selective privacy owner").into());
+                }
+                metrics.rpc_calls += 1;
+                metrics.rpc_successes += 1;
+            }
             let snap = manager.session_snapshot(key).await?;
             metrics.rpc_calls += 1;
             if let Some(s) = snap {
